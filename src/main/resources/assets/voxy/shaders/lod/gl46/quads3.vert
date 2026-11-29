@@ -59,6 +59,25 @@ void main() {
     vec3 cornerPoint = getQuadCornerPoint(quad, cornerId);
     camRelPos = cornerPoint - cameraSubPos;
 
+    // Cull back-facing translucent quads (e.g. ice, stained glass) so inner/bottom faces
+    // cannot overdraw front faces when depth writes are disabled.
+    // Fluids keep UP (visible from underwater) and side faces double-sided, culling only back-facing DOWN faces.
+    if ((quad.modelFlags & 4u) != 0u && (quad.modelFlags & 32u) == 0u) {
+        bool isFluid = (quad.modelFlags & 16u) != 0u;
+        if (!isFluid || quad.face == 0u) {
+            float axisDist = (quad.axis == 0u) ? camRelPos.y : ((quad.axis == 1u) ? camRelPos.z : camRelPos.x);
+            bool frontFacing = ((quad.face & 1u) != 0u) ? (axisDist < 0.0) : (axisDist > 0.0);
+            if (!frontFacing) {
+                gl_Position = vec4(0.0, 0.0, -1.0, 1.0);
+                #ifndef USE_NV_BARRY
+                uv = vec2(0.0);
+                #endif
+                interData = uvec4(0u);
+                return;
+            }
+        }
+    }
+
     vec4 pos4 = MVP * vec4(cornerPoint, 1.0f);
     pos4.xy += taaOffset*pos4.w;
 

@@ -623,6 +623,8 @@ public class ModelFactory {
 
         //TODO: THIS
         modelFlags |= isShaded?8:0;//model has AO and shade
+        modelFlags |= isFluid?16:0;//Is a fluid
+        modelFlags |= needsDoubleSidedQuads?32:0;//Is double-sided
 
         //modelFlags |= blockRenderLayer == RenderLayer.getSolid()?0:1;// should discard alpha
         MemoryUtil.memPutInt(uploadPtr, modelFlags); uploadPtr += 4;

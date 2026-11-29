@@ -28,6 +28,8 @@ struct QuadData {
 
     float lodScale;
     uint axis;
+    uint face;
+    uint modelFlags;
     //Used for computing the 4 corners of the quad
     vec3 basePoint;
     vec2 quadSizeAddin;
@@ -141,6 +143,8 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
 
     quad.lodScale = lodScale;
     quad.axis = face>>1;
+    quad.face = face;
+    quad.modelFlags = model.flagsA;
     quad.basePoint = (quadStart*lodScale)+vec3(baseSection<<5);
     #ifdef USE_SINGLE_TRI
     quad.quadSizeAddin = (faceSize.yw + (quadSize - 1)*2);
