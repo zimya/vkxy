@@ -62,6 +62,19 @@ public class VulkanOctreeTraverser {
         float sectionRenderDistance,
         IntArrayList outVisibleSections
     ) {
+        return this.traverse(camera, viewRotation, projMatrix, viewportWidth, viewportHeight, sectionRenderDistance, outVisibleSections, true);
+    }
+
+    public int traverse(
+        Camera camera,
+        Matrix4fc viewRotation,
+        Matrix4fc projMatrix,
+        int viewportWidth,
+        int viewportHeight,
+        float sectionRenderDistance,
+        IntArrayList outVisibleSections,
+        boolean allowNewRequests
+    ) {
         outVisibleSections.clear();
         this.visiblePositions.clear();
         this.visiblePosSet.clear();
@@ -102,9 +115,9 @@ public class VulkanOctreeTraverser {
             0.0,
             (TARGET_QUEUE_SIZE - pendingTasks) / TARGET_QUEUE_SIZE
         );
-        int maxRequests = (int) Math.ceil(
-            fullness * fullness * MAX_REQUESTS_PER_FRAME
-        );
+        int maxRequests = allowNewRequests
+            ? (int) Math.ceil(fullness * fullness * MAX_REQUESTS_PER_FRAME)
+            : 0;
 
         // Vanilla Minecraft render distance tracking for LOD boundary culling
         Minecraft client = Minecraft.getInstance();
@@ -256,7 +269,7 @@ public class VulkanOctreeTraverser {
 
             if (shouldDescend) {
                 int childPtr = nodeData.getChildPtr(nodeId);
-                if (childPtr != -1) {
+                if (childPtr != -1 && childPtr != NodeManager.SENTINEL_EMPTY_CHILD_PTR) {
                     int childCount = nodeData.getChildPtrCount(nodeId);
                     boolean allChildrenReady = true;
                     for (int c = 0; c < childCount; c++) {
@@ -311,17 +324,12 @@ public class VulkanOctreeTraverser {
 
                         int cMesh = nodeData.getNodeGeometry(cNodeId);
                         int cChildPtr = nodeData.getChildPtr(cNodeId);
-                        boolean inFlight = nodeData.isNodeRequestInFlight(
-                            cNodeId
-                        );
-                        // If child is in-flight or has neither mesh nor deeper child tree, it is an unbuilt gap
-                        if (
-                            inFlight ||
-                            (cMesh == NodeManager.NULL_GEOMETRY_ID &&
-                                cChildPtr == -1)
-                        ) {
+                        // Only treat a child as an unbuilt gap if it has neither its own mesh nor any deeper children.
+                        // Do NOT check isNodeRequestInFlight(cNodeId) here: that flag only means cNodeId is building
+                        // its own grandchildren, while cNodeId itself already has a valid mesh ready to render.
+                        if (cMesh == NodeManager.NULL_GEOMETRY_ID && cChildPtr == -1) {
                             allChildrenReady = false;
-                            if (!inFlight && requestCount < maxRequests) {
+                            if (!nodeData.isNodeRequestInFlight(cNodeId) && requestCount < maxRequests) {
                                 this.nodeManager.processRequest(cPos);
                                 requestCount++;
                             }

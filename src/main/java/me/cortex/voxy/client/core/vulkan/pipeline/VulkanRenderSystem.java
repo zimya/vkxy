@@ -26,6 +26,7 @@ import org.joml.Matrix4f;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -60,7 +61,17 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
     private final RenderGenerationService renderGen;
     private final RenderDistanceTracker renderDistanceTracker;
 
+    private static final long STALE_PRUNE_WHEN_ZOOMED_FREE_BYTES = 768L * 1024 * 1024;
+    private static final int STALE_PRUNE_WHEN_ZOOMED_FREE_SECTIONS = 131_072;
+    private static final long SOFT_FREE_BYTES = 384L * 1024 * 1024;
+    private static final long TARGET_FREE_BYTES = 512L * 1024 * 1024;
+    private static final long REQUEST_PAUSE_FREE_BYTES = 192L * 1024 * 1024;
+    private static final int SOFT_FREE_SECTIONS = 65_536;
+    private static final int TARGET_FREE_SECTIONS = 81_920;
+    private static final int REQUEST_PAUSE_FREE_SECTIONS = 16_384;
+
     private final ConcurrentLinkedQueue<BuiltSection> completedMeshesQueue = new ConcurrentLinkedQueue<>();
+    private final ArrayDeque<BuiltSection> pendingMeshesQueue = new ArrayDeque<>(512);
     private final ConcurrentLinkedQueue<ChildChange> childChangesQueue = new ConcurrentLinkedQueue<>();
     private final IntArrayList activeSectionIds = new IntArrayList(8192);
     private int evictionTickCounter = 0;
@@ -137,10 +148,25 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             this.nodeManager.processChildChange(change.key, change.childExistence);
         }
 
-        // Drain completed mesh results
+        // Drain completed mesh results (defer non-empty meshes if VRAM/arena is temporarily full
+        // so nodes never get falsely marked as EMPTY_GEOMETRY_ID)
         BuiltSection built;
         while ((built = this.completedMeshesQueue.poll()) != null) {
-            this.nodeManager.processGeometryResult(built);
+            this.pendingMeshesQueue.addLast(built);
+        }
+        while (!this.pendingMeshesQueue.isEmpty()) {
+            BuiltSection next = this.pendingMeshesQueue.peekFirst();
+            if (!this.nodeManager.isTrackedPosition(next.position)) {
+                this.pendingMeshesQueue.pollFirst();
+                next.free();
+                continue;
+            }
+            if (next.isEmpty() || this.geometryManager.canAllocate(next)) {
+                this.pendingMeshesQueue.pollFirst();
+                this.nodeManager.processGeometryResult(next);
+            } else {
+                break;
+            }
         }
 
         this.nodeManager.getNodeUpdates().clear();
@@ -217,10 +243,13 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         int width = client.getWindow().getWidth();
         int height = client.getWindow().getHeight();
 
-        // Run hierarchical octree traversal
+        // Run hierarchical octree traversal (pause new requests while VRAM pressure or deferred queue clears)
+        boolean allowNewRequests = this.pendingMeshesQueue.isEmpty()
+                && this.geometryManager.getProjectedFreeBytes() >= REQUEST_PAUSE_FREE_BYTES
+                && this.geometryManager.getProjectedFreeSections() >= REQUEST_PAUSE_FREE_SECTIONS;
         int visibleCount = this.traverser.traverse(
                 camera, viewMatrix, mcProj, width, height,
-                VoxyConfig.CONFIG.sectionRenderDistance, this.activeSectionIds
+                VoxyConfig.CONFIG.sectionRenderDistance, this.activeSectionIds, allowNewRequests
         );
 
         if (visibleCount > 0) {
@@ -242,106 +271,148 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
 
     private void tickEviction(double camX, double camY, double camZ, float zoomRatio) {
         this.evictionTickCounter++;
-        // Check eviction every 30 frames (~0.5s)
-        if (this.evictionTickCounter % 30 != 0) return;
+
+        boolean hasDeferred = !this.pendingMeshesQueue.isEmpty();
+        long projectedFree = this.geometryManager.getProjectedFreeBytes();
+        int projectedFreeSections = this.geometryManager.getProjectedFreeSections();
+        boolean needsMoreFreeSpace = projectedFree < SOFT_FREE_BYTES || projectedFreeSections < SOFT_FREE_SECTIONS;
+        boolean needsFragmentationRelief = hasDeferred && this.geometryManager.getPendingRemovalBytes() < 64L * 1024 * 1024;
+        boolean underPressure = needsMoreFreeSpace || needsFragmentationRelief;
+        boolean shouldPruneStaleWhileZoomed = zoomRatio <= 1.25f
+                || projectedFree < STALE_PRUNE_WHEN_ZOOMED_FREE_BYTES
+                || projectedFreeSections < STALE_PRUNE_WHEN_ZOOMED_FREE_SECTIONS;
+        boolean periodicStale = (this.evictionTickCounter % 15 == 0) && shouldPruneStaleWhileZoomed;
+
+        if (!underPressure && !periodicStale) return;
 
         long[] positions = this.nodeManager.getActiveSectionPositions();
         if (positions.length == 0) return;
 
         FrustumIntersection frustum = this.traverser.getLastFrustum();
 
-        // 1. Stale fine-level node pruning:
-        // Evict Level 0 and Level 1 nodes that are far beyond their active LOD range (created during zoom or flight)
-        // This triggers parent node coarse meshing and collapses the octree back to a compact state!
-        LongArrayList staleList = new LongArrayList();
-        double maxLvl0Dist = Math.max(480.0 * zoomRatio, 480.0);
-        double maxLvl0DistSq = maxLvl0Dist * maxLvl0Dist;
-        double maxLvl1Dist = Math.max(960.0 * zoomRatio, 960.0);
-        double maxLvl1DistSq = maxLvl1Dist * maxLvl1Dist;
+        // 1. Stale fine-level node pruning (periodic):
+        // Evict Level 0 and Level 1 LEAF nodes whose parent is also strictly outside the frustum,
+        // avoiding collapse/rebuild thrashing on nodes straddling the zoomed frustum boundary.
+        if (periodicStale) {
+            LongArrayList staleList = new LongArrayList();
+            double clampedZoom = Math.min(zoomRatio, 1.5);
+            double maxLvl0Dist = 480.0 * clampedZoom;
+            double maxLvl0DistSq = maxLvl0Dist * maxLvl0Dist;
+            double maxLvl1Dist = 960.0 * clampedZoom;
+            double maxLvl1DistSq = maxLvl1Dist * maxLvl1Dist;
 
-        for (long pos : positions) {
-            int lvl = WorldEngine.getLevel(pos);
-            if (lvl >= 2) continue; // Keep Level 2, 3, 4 permanently for stable baseline coverage
-
-            // CRITICAL: NEVER evict nodes that are within the view frustum!
-            // Evicting in-frustum nodes causes immediate terrain holes/flickering before parent meshes build.
-            if (isInsideFrustum(frustum, pos, camX, camY, camZ)) {
-                continue;
-            }
-
-            // Use horizontal (XZ) distance to avoid falsely evicting terrain beneath high-altitude cameras (e.g. Y=500+)
-            double distSq = getHorizontalDistanceSq(pos, camX, camZ);
-            if (lvl == 0 && distSq > maxLvl0DistSq) {
-                staleList.add(pos);
-            } else if (lvl == 1 && distSq > maxLvl1DistSq) {
-                staleList.add(pos);
-            }
-        }
-
-        if (!staleList.isEmpty()) {
-            staleList.sort((a, b) -> {
-                int lvlA = WorldEngine.getLevel(a);
-                int lvlB = WorldEngine.getLevel(b);
-                if (lvlA != lvlB) return Integer.compare(lvlA, lvlB);
-                return Double.compare(getHorizontalDistanceSq(b, camX, camZ), getHorizontalDistanceSq(a, camX, camZ));
-            });
-            int evicted = 0;
-            int maxEvict = 256;
-            for (int i = 0; i < staleList.size() && evicted < maxEvict; i++) {
-                this.nodeManager.removeNodeGeometry(staleList.getLong(i));
-                evicted++;
-            }
-            if (evicted > 0) {
-                Logger.info("Vulkan LOD pruning: evicted " + evicted + " stale fine-level nodes (active: " + positions.length + ")");
-            }
-        }
-
-        // 2. Emergency eviction when free geometry memory is constrained (< 256MB)
-        long freeBytes = this.geometryManager.getFreeBytes();
-        if (freeBytes < 256L * 1024 * 1024) {
-            // Candidate filtering: NEVER evict nodes that are within the current view frustum!
-            // NEVER evict Level >= 2 nodes to preserve baseline coarse LOD coverage across all angles!
-            LongArrayList candidateList = new LongArrayList();
             for (long pos : positions) {
                 int lvl = WorldEngine.getLevel(pos);
-                if (lvl >= 2) continue; // Keep Level 2, 3, 4 permanently to guarantee no void holes
+                if (lvl >= 2 || !this.nodeManager.isLeafNode(pos)) continue;
 
-                if (isInsideFrustum(frustum, pos, camX, camY, camZ)) {
-                    continue;
+                if (isInsideFrustum(frustum, pos, camX, camY, camZ)) continue;
+                if (isParentInsideFrustum(frustum, pos, camX, camY, camZ)) continue;
+
+                double distSq = getHorizontalDistanceSq(pos, camX, camZ);
+                if ((lvl == 0 && distSq > maxLvl0DistSq) || (lvl == 1 && distSq > maxLvl1DistSq)) {
+                    staleList.add(pos);
                 }
-
-                candidateList.add(pos);
             }
 
-            if (candidateList.isEmpty()) return;
-
-            // Sort: Level 0 first (finest LODs take up 90%+ VRAM), then by distance descending
-            candidateList.sort((a, b) -> {
-                int lvlA = WorldEngine.getLevel(a);
-                int lvlB = WorldEngine.getLevel(b);
-                if (lvlA != lvlB) {
-                    return Integer.compare(lvlA, lvlB); // Lower level evicted first
+            if (!staleList.isEmpty()) {
+                sortCandidatesByLevelAndDist(staleList, camX, camZ);
+                int evicted = evictLeafCandidates(staleList, 512, false);
+                if (evicted > 0) {
+                    Logger.info("Vulkan LOD pruning: collapsed " + evicted + " stale fine-level leaf groups (active: " + positions.length + ")");
                 }
-                double distA = getHorizontalDistanceSq(a, camX, camZ);
-                double distB = getHorizontalDistanceSq(b, camX, camZ);
-                return Double.compare(distB, distA);
-            });
-
-            // Evict up to 256 outside-frustum nodes per sweep
-            int evicted = 0;
-            int maxEvict = 256;
-            for (int i = 0; i < candidateList.size() && evicted < maxEvict; i++) {
-                long pos = candidateList.getLong(i);
-                this.nodeManager.removeNodeGeometry(pos);
-                evicted++;
-            }
-
-            if (evicted > 0) {
-                Logger.info("Vulkan geometry eviction triggered: evicted " + evicted +
-                        " outside-frustum nodes. Free: " + (this.geometryManager.getFreeBytes() / (1024 * 1024)) +
-                        "MB / " + (this.geometryManager.getCapacityBytes() / (1024 * 1024)) + "MB");
             }
         }
+
+        // 2. Pressure eviction (runs every frame when projected free memory/slots are below target)
+        projectedFree = this.geometryManager.getProjectedFreeBytes();
+        projectedFreeSections = this.geometryManager.getProjectedFreeSections();
+        needsMoreFreeSpace = projectedFree < SOFT_FREE_BYTES || projectedFreeSections < SOFT_FREE_SECTIONS;
+        needsFragmentationRelief = hasDeferred && this.geometryManager.getPendingRemovalBytes() < 64L * 1024 * 1024;
+        if (!needsMoreFreeSpace && !needsFragmentationRelief) {
+            return;
+        }
+
+        LongArrayList primaryCandidates = new LongArrayList();
+        LongArrayList straddlingCandidates = new LongArrayList();
+        for (long pos : positions) {
+            int lvl = WorldEngine.getLevel(pos);
+            if (lvl >= 2 || !this.nodeManager.isLeafNode(pos)) continue;
+            if (isInsideFrustum(frustum, pos, camX, camY, camZ)) continue;
+
+            if (isParentInsideFrustum(frustum, pos, camX, camY, camZ)) {
+                if (lvl == 0) {
+                    straddlingCandidates.add(pos);
+                }
+            } else {
+                primaryCandidates.add(pos);
+            }
+        }
+
+        int totalEvicted = 0;
+        if (!primaryCandidates.isEmpty()) {
+            sortCandidatesByLevelAndDist(primaryCandidates, camX, camZ);
+            totalEvicted += evictLeafCandidates(primaryCandidates, 2048, true);
+        }
+
+        // Pass B: only in genuine severe shortage (< 192MB free or blocked deferred uploads), allow collapsing
+        // outside-frustum Level 0 leaves whose Level 1 parent straddles the frustum boundary.
+        if (!straddlingCandidates.isEmpty()
+                && (this.geometryManager.getProjectedFreeBytes() < REQUEST_PAUSE_FREE_BYTES
+                    || this.geometryManager.getProjectedFreeSections() < REQUEST_PAUSE_FREE_SECTIONS
+                    || (hasDeferred && this.geometryManager.getPendingRemovalBytes() < 64L * 1024 * 1024))) {
+            sortCandidatesByLevelAndDist(straddlingCandidates, camX, camZ);
+            totalEvicted += evictLeafCandidates(straddlingCandidates, 512, true);
+        }
+
+        if (totalEvicted > 0) {
+            Logger.info("Vulkan geometry eviction triggered: collapsed " + totalEvicted +
+                    " outside-frustum leaf groups. Free: " + (this.geometryManager.getFreeBytes() / (1024 * 1024)) +
+                    "MB (projected " + (this.geometryManager.getProjectedFreeBytes() / (1024 * 1024)) + "MB) / " +
+                    (this.geometryManager.getCapacityBytes() / (1024 * 1024)) + "MB");
+        }
+    }
+
+    private int evictLeafCandidates(LongArrayList candidates, int maxCollapses, boolean stopAtTargetHeadroom) {
+        int collapsed = 0;
+        for (int i = 0; i < candidates.size() && collapsed < maxCollapses; i++) {
+            if (stopAtTargetHeadroom
+                    && this.geometryManager.getProjectedFreeBytes() >= TARGET_FREE_BYTES
+                    && this.geometryManager.getProjectedFreeSections() >= TARGET_FREE_SECTIONS
+                    && (this.pendingMeshesQueue.isEmpty() || this.geometryManager.getPendingRemovalBytes() >= 64L * 1024 * 1024)) {
+                break;
+            }
+            long pos = candidates.getLong(i);
+            // Only evict if still an active leaf; collapsing one Level 0 sibling removes all siblings at once
+            if (!this.nodeManager.isLeafNode(pos)) {
+                continue;
+            }
+            this.nodeManager.removeNodeGeometry(pos);
+            collapsed++;
+        }
+        return collapsed;
+    }
+
+    private static void sortCandidatesByLevelAndDist(LongArrayList list, double camX, double camZ) {
+        list.sort((a, b) -> {
+            int lvlA = WorldEngine.getLevel(a);
+            int lvlB = WorldEngine.getLevel(b);
+            if (lvlA != lvlB) {
+                return Integer.compare(lvlA, lvlB);
+            }
+            return Double.compare(getHorizontalDistanceSq(b, camX, camZ), getHorizontalDistanceSq(a, camX, camZ));
+        });
+    }
+
+    private static boolean isParentInsideFrustum(FrustumIntersection frustum, long pos, double camX, double camY, double camZ) {
+        int lvl = WorldEngine.getLevel(pos);
+        if (lvl >= WorldEngine.MAX_LOD_LAYER) return true;
+        long parentPos = WorldEngine.getWorldSectionId(
+                lvl + 1,
+                WorldEngine.getX(pos) >> 1,
+                WorldEngine.getY(pos) >> 1,
+                WorldEngine.getZ(pos) >> 1
+        );
+        return isInsideFrustum(frustum, parentPos, camX, camY, camZ);
     }
 
     private static boolean isInsideFrustum(FrustumIntersection frustum, long pos, double camX, double camY, double camZ) {
@@ -542,6 +613,9 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
 
         BuiltSection built;
         while ((built = this.completedMeshesQueue.poll()) != null) {
+            built.free();
+        }
+        while ((built = this.pendingMeshesQueue.pollFirst()) != null) {
             built.free();
         }
         this.childChangesQueue.clear();

@@ -1441,6 +1441,15 @@ public class NodeManager {
         return this.activeSectionMap.keySet().toLongArray();
     }
 
+    public boolean isLeafNode(long pos) {
+        int nodeId = this.activeSectionMap.get(pos);
+        return nodeId != -1 && (nodeId & NODE_TYPE_MSK) == NODE_TYPE_LEAF;
+    }
+
+    public boolean isTrackedPosition(long pos) {
+        return this.activeSectionMap.containsKey(pos);
+    }
+
 
     //==================================================================================================================
 

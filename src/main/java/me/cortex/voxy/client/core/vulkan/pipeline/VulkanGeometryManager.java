@@ -29,6 +29,8 @@ public class VulkanGeometryManager implements IGeometryManager {
     private final int maxSectionCount;
     private final long geometryCapacityBytes;
     private long allocatedQuads = 0;
+    private long pendingRemovalQuads = 0;
+    private int pendingRemovalSections = 0;
     private long lastOomLogTime = 0;
 
     public VulkanGeometryManager(VulkanSectionGeometryData geometryData) {
@@ -51,9 +53,21 @@ public class VulkanGeometryManager implements IGeometryManager {
         MemoryUtil.memSet(metaAddr, 0, SECTION_METADATA_SIZE);
     }
 
+    public boolean canAllocate(BuiltSection built) {
+        if (built == null || built.isEmpty() || built.geometryBuffer.size == 0) {
+            return true;
+        }
+        if (this.allocationSet.getCount() >= this.maxSectionCount) {
+            return false;
+        }
+        long quadCount = built.geometryBuffer.size / 8L;
+        int upsized = (int) ((quadCount + 127L) & ~127L);
+        return upsized <= 0 || this.allocationHeap.canAlloc(upsized);
+    }
+
     @Override
     public int uploadSection(BuiltSection built) {
-        if (built == null || built.isEmpty()) {
+        if (built == null || built.isEmpty() || built.geometryBuffer.size == 0) {
             if (built != null) built.free();
             return NodeManager.EMPTY_GEOMETRY_ID;
         }
@@ -70,7 +84,7 @@ public class VulkanGeometryManager implements IGeometryManager {
                         "MB, used: " + (this.getAllocatedBytes() / (1024 * 1024)) + "MB (" + this.getSectionCount() + " sections)");
             }
             built.free();
-            return NodeManager.EMPTY_GEOMETRY_ID;
+            throw new IllegalStateException("Vulkan geometry buffer out of memory while uploading section");
         }
 
         int secId = this.allocationSet.allocateNext();
@@ -82,7 +96,7 @@ public class VulkanGeometryManager implements IGeometryManager {
             }
             this.allocationHeap.free(quadAddr);
             built.free();
-            return NodeManager.EMPTY_GEOMETRY_ID;
+            throw new IllegalStateException("Vulkan section allocation full while uploading section");
         }
 
         this.allocatedQuads += upsized;
@@ -155,6 +169,11 @@ public class VulkanGeometryManager implements IGeometryManager {
         if (id <= 0 || !this.sectionQuadAllocations.containsKey(id) || !this.pendingRemovalSet.add(id)) {
             return;
         }
+        long alloc = this.sectionQuadAllocations.get(id);
+        if (alloc != 0) {
+            this.pendingRemovalQuads += (int) alloc;
+        }
+        this.pendingRemovalSections++;
         this.pendingRemovals[this.currentFrameIndex].add(id);
     }
 
@@ -164,8 +183,10 @@ public class VulkanGeometryManager implements IGeometryManager {
             long quadAddr = alloc >>> 32;
             int size = (int) alloc;
             this.allocatedQuads = Math.max(0, this.allocatedQuads - size);
+            this.pendingRemovalQuads = Math.max(0, this.pendingRemovalQuads - size);
             this.allocationHeap.free(quadAddr);
         }
+        this.pendingRemovalSections = Math.max(0, this.pendingRemovalSections - 1);
 
         this.allocationSet.free(id);
 
@@ -196,6 +217,27 @@ public class VulkanGeometryManager implements IGeometryManager {
         return Math.max(0, this.geometryCapacityBytes - this.getAllocatedBytes());
     }
 
+    public long getPendingRemovalBytes() {
+        return this.pendingRemovalQuads * 8L;
+    }
+
+    public long getProjectedFreeBytes() {
+        long liveQuads = Math.max(0L, this.allocatedQuads - this.pendingRemovalQuads);
+        return Math.max(0L, this.geometryCapacityBytes - liveQuads * 8L);
+    }
+
+    public int getProjectedFreeSections() {
+        int liveSections = Math.max(0, this.getSectionCount() - this.pendingRemovalSections);
+        return Math.max(0, (this.maxSectionCount - 1) - liveSections);
+    }
+
+    public boolean hasContiguousHeadroom(long minBytes) {
+        long minQuads = ((minBytes + 7L) / 8L + 127L) & ~127L;
+        if (minQuads <= 0) return true;
+        if (minQuads > Integer.MAX_VALUE) return false;
+        return this.allocationHeap.canAlloc((int) minQuads);
+    }
+
     public void free() {
         for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
             this.pendingRemovals[i].clear();
@@ -203,6 +245,8 @@ public class VulkanGeometryManager implements IGeometryManager {
         this.pendingRemovalSet.clear();
         this.sectionQuadAllocations.clear();
         this.allocatedQuads = 0;
+        this.pendingRemovalQuads = 0;
+        this.pendingRemovalSections = 0;
         this.allocationHeap.reset();
     }
 }
