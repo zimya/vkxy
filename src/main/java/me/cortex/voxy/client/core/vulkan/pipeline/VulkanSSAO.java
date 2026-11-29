@@ -25,10 +25,12 @@ import java.util.Map;
  */
 public class VulkanSSAO {
     public static final int UNIFORM_BUFFER_SIZE = 256;
+    public static final int FRAMES_IN_FLIGHT = VulkanBridge.FRAMES_IN_FLIGHT;
 
     private final VulkanBridge bridge;
     private final int colorFormat;
-    private final VulkanBuffer uniformBuffer;
+    private final VulkanBuffer[] uniformBuffers = new VulkanBuffer[FRAMES_IN_FLIGHT];
+    private int activeFrameIndex = 0;
 
     private long descriptorSetLayout;
     private long pipelineLayout;
@@ -37,7 +39,9 @@ public class VulkanSSAO {
     public VulkanSSAO(VulkanBridge bridge, int colorFormat) {
         this.bridge = bridge;
         this.colorFormat = colorFormat;
-        this.uniformBuffer = VulkanBuffer.createHostVisible(bridge, UNIFORM_BUFFER_SIZE, VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            this.uniformBuffers[i] = VulkanBuffer.createHostVisible(bridge, UNIFORM_BUFFER_SIZE, VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        }
         initPipeline();
     }
 
@@ -207,7 +211,14 @@ public class VulkanSSAO {
     }
 
     public void render(VkCommandBuffer cb, long depthImageView, long depthSampler, Matrix4fc proj, int width, int height, float vanillaRd) {
+        this.activeFrameIndex = (this.activeFrameIndex + 1) % FRAMES_IN_FLIGHT;
+        render(cb, depthImageView, depthSampler, proj, width, height, vanillaRd, this.activeFrameIndex);
+    }
+
+    public void render(VkCommandBuffer cb, long depthImageView, long depthSampler, Matrix4fc proj, int width, int height, float vanillaRd, int frameIndex) {
         if (this.pipeline == 0 || depthImageView == 0 || depthSampler == 0) return;
+        int idx = Math.floorMod(frameIndex, FRAMES_IN_FLIGHT);
+        VulkanBuffer uniformBuffer = this.uniformBuffers[idx];
 
         var mode = VoxyConfig.CONFIG.getSSAOMode();
         float radius = 1.6f;
@@ -221,8 +232,8 @@ public class VulkanSSAO {
             radius = 1.8f;
         }
 
-        // Upload uniforms
-        long ptr = this.uniformBuffer.map();
+        // Upload uniforms into this frame's UBO slot
+        long ptr = uniformBuffer.map();
         // 0..63: Proj
         new Matrix4f(proj).getToAddress(ptr);
         ptr += 64;
@@ -257,7 +268,7 @@ public class VulkanSSAO {
 
             // 0: uniformBuffer
             VkDescriptorBufferInfo.Buffer uboInfo = VkDescriptorBufferInfo.calloc(1, stack)
-                    .buffer(this.uniformBuffer.getHandle()).offset(0).range(UNIFORM_BUFFER_SIZE);
+                    .buffer(uniformBuffer.getHandle()).offset(0).range(UNIFORM_BUFFER_SIZE);
             writes.get(0).sType(VK12.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
                     .dstBinding(0).descriptorCount(1).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
                     .pBufferInfo(uboInfo);
@@ -290,8 +301,11 @@ public class VulkanSSAO {
             VK12.vkDestroyDescriptorSetLayout(this.bridge.getDevice(), this.descriptorSetLayout, null);
             this.descriptorSetLayout = 0;
         }
-        if (this.uniformBuffer != null) {
-            this.uniformBuffer.free();
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            if (this.uniformBuffers[i] != null) {
+                this.uniformBuffers[i].free();
+                this.uniformBuffers[i] = null;
+            }
         }
     }
 }

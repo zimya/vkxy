@@ -36,11 +36,14 @@ public class VulkanHiZBuffer {
     private long[] mipImageViews;
     private long sampler = 0;
 
-    // Coarse CPU readback for hierarchical octree culling
+    // Coarse CPU readback for hierarchical octree culling (double-buffered across frames in flight)
+    public static final int FRAMES_IN_FLIGHT = VulkanBridge.FRAMES_IN_FLIGHT;
     private int coarseMipLevel = 0;
     private int coarseWidth = 0;
     private int coarseHeight = 0;
-    private VulkanBuffer coarseReadbackBuffer;
+    private final VulkanBuffer[] coarseReadbackBuffers = new VulkanBuffer[FRAMES_IN_FLIGHT];
+    private final boolean[] coarseReadbackReady = new boolean[FRAMES_IN_FLIGHT];
+    private int activeReadbackIndex = 0;
     private float[] coarseDepthGrid;
 
     private boolean isReady = false;
@@ -171,13 +174,16 @@ public class VulkanHiZBuffer {
                 this.mipImageViews[i] = pView.get(0);
             }
 
-            // Setup coarse CPU readback buffer (~64x32 resolution)
+            // Setup coarse CPU readback buffers (~64x32 resolution)
             this.coarseMipLevel = Math.min(4, this.levels - 1);
             this.coarseWidth = Math.max(1, this.width >> this.coarseMipLevel);
             this.coarseHeight = Math.max(1, this.height >> this.coarseMipLevel);
-            this.coarseReadbackBuffer = VulkanBuffer.createHostVisible(this.bridge,
-                    (long) this.coarseWidth * this.coarseHeight * 4L,
-                    VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            long coarseSize = (long) this.coarseWidth * this.coarseHeight * 4L;
+            for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+                this.coarseReadbackBuffers[i] = VulkanBuffer.createHostVisible(this.bridge, coarseSize,
+                        VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                this.coarseReadbackReady[i] = false;
+            }
             this.coarseDepthGrid = new float[this.coarseWidth * this.coarseHeight];
         }
 
@@ -186,7 +192,13 @@ public class VulkanHiZBuffer {
     }
 
     public void build(VkCommandBuffer cb, long depthImage, long depthImageView, long depthSampler, int srcWidth, int srcHeight) {
+        build(cb, depthImage, depthImageView, depthSampler, srcWidth, srcHeight, this.activeReadbackIndex);
+    }
+
+    public void build(VkCommandBuffer cb, long depthImage, long depthImageView, long depthSampler, int srcWidth, int srcHeight, int frameIndex) {
         if (depthImageView == 0 || depthSampler == 0 || srcWidth <= 0 || srcHeight <= 0) return;
+        int rbIdx = Math.floorMod(frameIndex, FRAMES_IN_FLIGHT);
+        this.activeReadbackIndex = rbIdx;
 
         int targetWidth = srcWidth;
         int targetHeight = srcHeight;
@@ -222,11 +234,12 @@ public class VulkanHiZBuffer {
             }
         }
 
-        // 1. Transition Level 0 to GENERAL
+        // 1. Transition Level 0 to GENERAL (wait for prior compute/transfer usage of Hi-Z image)
         transitionLayout(cb, this.vkImage, 0, 1,
                 VK12.VK_IMAGE_LAYOUT_UNDEFINED, VK12.VK_IMAGE_LAYOUT_GENERAL,
                 0, VK12.VK_ACCESS_SHADER_WRITE_BIT,
-                VK12.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK12.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
         // 2. Dispatch Level 0 (downsample scene depth to Hi-Z level 0)
         this.level0Pipeline.pushDescriptors(cb, null, new VulkanComputePipeline.ImageBinding[]{
@@ -255,7 +268,8 @@ public class VulkanHiZBuffer {
             transitionLayout(cb, this.vkImage, i, 1,
                     VK12.VK_IMAGE_LAYOUT_UNDEFINED, VK12.VK_IMAGE_LAYOUT_GENERAL,
                     0, VK12.VK_ACCESS_SHADER_WRITE_BIT,
-                    VK12.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK12.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
             this.downsamplePipeline.pushDescriptors(cb, null, new VulkanComputePipeline.ImageBinding[]{
                     VulkanComputePipeline.ImageBinding.storage(0, this.mipImageViews[i - 1]),
@@ -274,7 +288,8 @@ public class VulkanHiZBuffer {
                 VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
         // 5. Copy coarse mip to host readback buffer for CPU hierarchical octree culling
-        if (this.coarseReadbackBuffer != null) {
+        VulkanBuffer readbackBuffer = this.coarseReadbackBuffers[rbIdx];
+        if (readbackBuffer != null) {
             transitionLayout(cb, this.vkImage, this.coarseMipLevel, 1,
                     VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK12.VK_ACCESS_SHADER_READ_BIT, VK12.VK_ACCESS_TRANSFER_READ_BIT,
@@ -295,7 +310,7 @@ public class VulkanHiZBuffer {
                 copyRegion.imageExtent(it -> it.set(this.coarseWidth, this.coarseHeight, 1));
 
                 VK12.vkCmdCopyImageToBuffer(cb, this.vkImage, VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        this.coarseReadbackBuffer.getHandle(), copyRegion);
+                        readbackBuffer.getHandle(), copyRegion);
 
                 VkBufferMemoryBarrier.Buffer bufBarrier = VkBufferMemoryBarrier.calloc(1, stack)
                         .sType(VK12.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER)
@@ -303,15 +318,17 @@ public class VulkanHiZBuffer {
                         .dstAccessMask(VK12.VK_ACCESS_HOST_READ_BIT)
                         .srcQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
                         .dstQueueFamilyIndex(VK12.VK_QUEUE_FAMILY_IGNORED)
-                        .buffer(this.coarseReadbackBuffer.getHandle())
+                        .buffer(readbackBuffer.getHandle())
                         .offset(0)
-                        .size(this.coarseReadbackBuffer.getSize());
+                        .size(readbackBuffer.getSize());
 
                 VK12.vkCmdPipelineBarrier(cb,
                         VK12.VK_PIPELINE_STAGE_TRANSFER_BIT,
                         VK12.VK_PIPELINE_STAGE_HOST_BIT,
                         0, null, bufBarrier, null);
             }
+
+            this.coarseReadbackReady[rbIdx] = true;
 
             transitionLayout(cb, this.vkImage, this.coarseMipLevel, 1,
                     VK12.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK12.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -323,9 +340,15 @@ public class VulkanHiZBuffer {
     }
 
     public void updateCoarseDepthGrid() {
-        if (!this.isReady || this.coarseReadbackBuffer == null) return;
-        this.coarseReadbackBuffer.invalidate(0, (long) this.coarseWidth * this.coarseHeight * 4L);
-        long ptr = this.coarseReadbackBuffer.map();
+        updateCoarseDepthGrid((this.activeReadbackIndex + 1) % FRAMES_IN_FLIGHT);
+    }
+
+    public void updateCoarseDepthGrid(int frameIndex) {
+        int rbIdx = Math.floorMod(frameIndex, FRAMES_IN_FLIGHT);
+        VulkanBuffer readbackBuffer = this.coarseReadbackBuffers[rbIdx];
+        if (!this.isReady || readbackBuffer == null || !this.coarseReadbackReady[rbIdx]) return;
+        readbackBuffer.invalidate(0, (long) this.coarseWidth * this.coarseHeight * 4L);
+        long ptr = readbackBuffer.map();
         for (int i = 0; i < this.coarseDepthGrid.length; i++) {
             this.coarseDepthGrid[i] = MemoryUtil.memGetFloat(ptr + (long) i * 4L);
         }
@@ -417,9 +440,12 @@ public class VulkanHiZBuffer {
             this.vkImage = 0;
             this.vmaAllocation = 0;
         }
-        if (this.coarseReadbackBuffer != null) {
-            this.coarseReadbackBuffer.free();
-            this.coarseReadbackBuffer = null;
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            this.coarseReadbackReady[i] = false;
+            if (this.coarseReadbackBuffers[i] != null) {
+                this.coarseReadbackBuffers[i].free();
+                this.coarseReadbackBuffers[i] = null;
+            }
         }
     }
 

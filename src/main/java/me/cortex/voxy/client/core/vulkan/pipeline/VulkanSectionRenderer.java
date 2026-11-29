@@ -102,8 +102,16 @@ public class VulkanSectionRenderer {
         return this.geometryData;
     }
 
-    public void updateVisibleSections(int[] activeSectionIds, int count) {
+    public int beginFrame() {
         this.frameIndex = (this.frameIndex + 1) % FRAMES_IN_FLIGHT;
+        return this.frameIndex;
+    }
+
+    public int getFrameIndex() {
+        return this.frameIndex;
+    }
+
+    public void updateVisibleSections(int[] activeSectionIds, int count) {
         FrameData frame = this.frames[this.frameIndex];
         frame.sectionCount = count;
 
@@ -132,7 +140,7 @@ public class VulkanSectionRenderer {
         VkCommandBuffer cb = this.bridge.beginTransientCommandBuffer(this.frameIndex);
         try {
             this.culler.dispatchCulling(cb, sectionCount,
-                    this.viewport.getUniformBuffer(),
+                    this.viewport.getUniformBuffer(this.frameIndex),
                     frame.drawCallBuffer,
                     frame.drawCountCallBuffer,
                     this.geometryData.getMetadataBuffer(),
@@ -211,7 +219,7 @@ public class VulkanSectionRenderer {
         if (sectionCount <= 0 || frame.maxOpaqueDrawCount <= 0) return;
 
         this.terrainPipeline.bindAndDraw(cb, false,
-                this.viewport.getUniformBuffer(),
+                this.viewport.getUniformBuffer(this.frameIndex),
                 this.geometryData.getGeometryBuffer(),
                 this.geometryData.getMetadataBuffer(),
                 this.modelStore.getModelBuffer(),
@@ -234,7 +242,7 @@ public class VulkanSectionRenderer {
         if (sectionCount <= 0 || frame.maxTranslucentDrawCount <= 0) return;
 
         this.terrainPipeline.bindAndDraw(cb, true,
-                this.viewport.getUniformBuffer(),
+                this.viewport.getUniformBuffer(this.frameIndex),
                 this.geometryData.getGeometryBuffer(),
                 this.geometryData.getMetadataBuffer(),
                 this.modelStore.getModelBuffer(),

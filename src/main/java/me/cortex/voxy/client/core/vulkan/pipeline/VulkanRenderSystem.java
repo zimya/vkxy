@@ -128,6 +128,9 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
 
     @Override
     public void onFrameStart() {
+        int frameIdx = this.sectionRenderer.beginFrame();
+        this.geometryManager.beginFrame(frameIdx);
+
         // Drain child changes
         ChildChange change;
         while ((change = this.childChangesQueue.poll()) != null) {
@@ -144,7 +147,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
 
         this.modelService.tick(100_000_000);
 
-        this.sectionRenderer.getHiZBuffer().updateCoarseDepthGrid();
+        this.sectionRenderer.getHiZBuffer().updateCoarseDepthGrid(frameIdx);
 
         Minecraft client = Minecraft.getInstance();
         Camera camera = client.gameRenderer.mainCamera();
@@ -209,7 +212,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             }
         }
 
-        this.sectionRenderer.getViewport().update(voxyProj, viewMatrix, camX, camY, camZ, fogColor, fogParams, fadeParams);
+        this.sectionRenderer.getViewport().update(voxyProj, viewMatrix, camX, camY, camZ, fogColor, fogParams, fadeParams, frameIdx);
 
         int width = client.getWindow().getWidth();
         int height = client.getWindow().getHeight();
@@ -441,7 +444,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             long vkDepthSampler = this.bridge.getVkSampler(sampler);
 
             float vanillaRd = mc.options != null ? mc.options.getEffectiveRenderDistance() * 16.0f : 192.0f;
-            this.ssao.render(cb, vkDepthView, vkDepthSampler, this.sectionRenderer.getViewport().projection, width, height, vanillaRd);
+            this.ssao.render(cb, vkDepthView, vkDepthSampler, this.sectionRenderer.getViewport().projection, width, height, vanillaRd, this.sectionRenderer.getFrameIndex());
         }
     }
 
@@ -467,7 +470,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
 
         VkCommandBuffer cb = this.bridge.allocateAndBeginCommandEncoderTransientBuffer();
         try {
-            this.sectionRenderer.getHiZBuffer().build(cb, vkDepthImage, vkDepthView, vkDepthSampler, width, height);
+            this.sectionRenderer.getHiZBuffer().build(cb, vkDepthImage, vkDepthView, vkDepthSampler, width, height, this.sectionRenderer.getFrameIndex());
         } finally {
             VK12.vkEndCommandBuffer(cb);
             this.bridge.executeCommandBuffer(cb);

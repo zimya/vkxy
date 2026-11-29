@@ -1,9 +1,12 @@
 package me.cortex.voxy.client.core.vulkan.pipeline;
 
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import me.cortex.voxy.client.core.rendering.building.BuiltSection;
 import me.cortex.voxy.client.core.rendering.hierachical.NodeManager;
 import me.cortex.voxy.client.core.rendering.section.geometry.IGeometryManager;
+import me.cortex.voxy.client.core.vulkan.bridge.VulkanBridge;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.AllocationArena;
 import me.cortex.voxy.common.util.HierarchicalBitSet;
@@ -14,11 +17,15 @@ import java.util.function.Consumer;
 
 public class VulkanGeometryManager implements IGeometryManager {
     public static final int SECTION_METADATA_SIZE = 32;
+    public static final int FRAMES_IN_FLIGHT = VulkanBridge.FRAMES_IN_FLIGHT;
 
     private final VulkanSectionGeometryData geometryData;
     private final HierarchicalBitSet allocationSet;
     private final AllocationArena allocationHeap;
     private final Int2LongOpenHashMap sectionQuadAllocations = new Int2LongOpenHashMap();
+    private final IntArrayList[] pendingRemovals = new IntArrayList[FRAMES_IN_FLIGHT];
+    private final IntOpenHashSet pendingRemovalSet = new IntOpenHashSet();
+    private int currentFrameIndex = 0;
     private final int maxSectionCount;
     private final long geometryCapacityBytes;
     private long allocatedQuads = 0;
@@ -28,6 +35,9 @@ public class VulkanGeometryManager implements IGeometryManager {
         this.geometryData = geometryData;
         this.maxSectionCount = geometryData.getMaxSectionCount();
         this.geometryCapacityBytes = geometryData.getGeometryCapacityBytes();
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            this.pendingRemovals[i] = new IntArrayList();
+        }
 
         this.allocationSet = new HierarchicalBitSet(this.maxSectionCount);
         // Reserve section ID 0 so that 0 is never allocated to a valid section
@@ -125,10 +135,30 @@ public class VulkanGeometryManager implements IGeometryManager {
         return this.uploadSection(section);
     }
 
+    /**
+     * Advances the frame ring and frees geometry removals queued {@link #FRAMES_IN_FLIGHT} frames ago,
+     * ensuring in-flight GPU draws no longer reference those metadata/geometry regions.
+     */
+    public void beginFrame(int frameIndex) {
+        this.currentFrameIndex = Math.floorMod(frameIndex, FRAMES_IN_FLIGHT);
+        IntArrayList toFree = this.pendingRemovals[this.currentFrameIndex];
+        for (int i = 0; i < toFree.size(); i++) {
+            int id = toFree.getInt(i);
+            this.pendingRemovalSet.remove(id);
+            this.freeSectionImmediate(id);
+        }
+        toFree.clear();
+    }
+
     @Override
     public void removeSection(int id) {
-        if (id <= 0) return;
+        if (id <= 0 || !this.sectionQuadAllocations.containsKey(id) || !this.pendingRemovalSet.add(id)) {
+            return;
+        }
+        this.pendingRemovals[this.currentFrameIndex].add(id);
+    }
 
+    private void freeSectionImmediate(int id) {
         long alloc = this.sectionQuadAllocations.remove(id);
         if (alloc != 0) {
             long quadAddr = alloc >>> 32;
@@ -167,6 +197,10 @@ public class VulkanGeometryManager implements IGeometryManager {
     }
 
     public void free() {
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            this.pendingRemovals[i].clear();
+        }
+        this.pendingRemovalSet.clear();
         this.sectionQuadAllocations.clear();
         this.allocatedQuads = 0;
         this.allocationHeap.reset();

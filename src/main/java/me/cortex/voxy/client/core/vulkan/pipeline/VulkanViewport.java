@@ -12,7 +12,9 @@ import org.lwjgl.vulkan.VK12;
 
 public class VulkanViewport {
     public static final int UNIFORM_SIZE = 512;
-    private final VulkanBuffer uniformBuffer;
+    public static final int FRAMES_IN_FLIGHT = VulkanBridge.FRAMES_IN_FLIGHT;
+    private final VulkanBuffer[] uniformBuffers = new VulkanBuffer[FRAMES_IN_FLIGHT];
+    private int activeFrameIndex = 0;
 
     public final Matrix4f projection = new Matrix4f();
     public final Matrix4f modelView = new Matrix4f();
@@ -32,7 +34,9 @@ public class VulkanViewport {
     public boolean prevValid = false;
 
     public VulkanViewport(VulkanBridge bridge) {
-        this.uniformBuffer = VulkanBuffer.createHostVisible(bridge, UNIFORM_SIZE, VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            this.uniformBuffers[i] = VulkanBuffer.createHostVisible(bridge, UNIFORM_SIZE, VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        }
     }
 
     public void update(Matrix4fc proj, Matrix4fc view, double camX, double camY, double camZ) {
@@ -41,6 +45,13 @@ public class VulkanViewport {
 
     public void update(Matrix4fc proj, Matrix4fc view, double camX, double camY, double camZ,
                        org.joml.Vector4fc fogColor, org.joml.Vector4fc fogParams, org.joml.Vector4fc fadeParams) {
+        update(proj, view, camX, camY, camZ, fogColor, fogParams, fadeParams, (this.activeFrameIndex + 1) % FRAMES_IN_FLIGHT);
+    }
+
+    public void update(Matrix4fc proj, Matrix4fc view, double camX, double camY, double camZ,
+                       org.joml.Vector4fc fogColor, org.joml.Vector4fc fogParams, org.joml.Vector4fc fadeParams,
+                       int frameIndex) {
+        this.activeFrameIndex = Math.floorMod(frameIndex, FRAMES_IN_FLIGHT);
         this.cameraX = camX;
         this.cameraY = camY;
         this.cameraZ = camZ;
@@ -79,8 +90,8 @@ public class VulkanViewport {
             isCameraMoving = (viewDot < rotThreshold) || (distSq > 0.0025) || (fovDiff > 0.0005f);
         }
 
-        // Upload to uniform buffer
-        long ptr = this.uniformBuffer.map();
+        // Upload to current frame's uniform buffer to avoid overwriting in-flight GPU data
+        long ptr = this.uniformBuffers[this.activeFrameIndex].map();
 
         // 0..63: Translate MVP by -innerTranslation
         Matrix4f translatedMVP = new Matrix4f(this.MVP);
@@ -218,12 +229,19 @@ public class VulkanViewport {
     }
 
     public VulkanBuffer getUniformBuffer() {
-        return this.uniformBuffer;
+        return this.uniformBuffers[this.activeFrameIndex];
+    }
+
+    public VulkanBuffer getUniformBuffer(int frameIndex) {
+        return this.uniformBuffers[Math.floorMod(frameIndex, FRAMES_IN_FLIGHT)];
     }
 
     public void free() {
-        if (this.uniformBuffer != null) {
-            this.uniformBuffer.free();
+        for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            if (this.uniformBuffers[i] != null) {
+                this.uniformBuffers[i].free();
+                this.uniformBuffers[i] = null;
+            }
         }
     }
 }
