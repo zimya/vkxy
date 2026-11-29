@@ -58,7 +58,7 @@ void main() {
     if (idx >= count) {
         return;
     }
-    uint sid = indirectLookup[idx];
+    uint sid = indirectLookup[idx] & 0x0FFFFFFFu;
     SectionMeta section = sectionData[sid];
 
     // Compute total quads of this section

@@ -1,6 +1,8 @@
 package me.cortex.voxy.client.core.vulkan.pipeline;
 
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.building.RenderGenerationService;
@@ -24,6 +26,10 @@ public class VulkanOctreeTraverser {
     private final NodeManager nodeManager;
     private final RenderGenerationService renderGen;
     private final IntArrayList queue = new IntArrayList(8192);
+    private final LongArrayList visiblePositions = new LongArrayList(8192);
+    private final LongOpenHashSet visiblePosSet = new LongOpenHashSet(8192);
+    private final LongOpenHashSet finerCoverageSet = new LongOpenHashSet(8192);
+    private final IntArrayList lastSkirtMasks = new IntArrayList(8192);
     private FrustumIntersection lastFrustum;
     private int lastCulledByVanillaCount = 0;
 
@@ -43,6 +49,10 @@ public class VulkanOctreeTraverser {
         return this.lastCulledByVanillaCount;
     }
 
+    public IntArrayList getLastSkirtMasks() {
+        return this.lastSkirtMasks;
+    }
+
     public int traverse(
         Camera camera,
         Matrix4fc viewRotation,
@@ -53,6 +63,10 @@ public class VulkanOctreeTraverser {
         IntArrayList outVisibleSections
     ) {
         outVisibleSections.clear();
+        this.visiblePositions.clear();
+        this.visiblePosSet.clear();
+        this.finerCoverageSet.clear();
+        this.lastSkirtMasks.clear();
         NodeStore nodeData = this.nodeManager.getNodeData();
 
         double camX = camera.position().x();
@@ -190,6 +204,7 @@ public class VulkanOctreeTraverser {
                 )
             ) {
                 this.lastCulledByVanillaCount++;
+                this.markFinerCoverage(lvl, x, y, z, true);
                 continue;
             }
 
@@ -290,6 +305,7 @@ public class VulkanOctreeTraverser {
                                 chunkCache
                             )
                         ) {
+                            this.markFinerCoverage(cLvl, cX, cY, cZ, true);
                             continue;
                         }
 
@@ -322,7 +338,7 @@ public class VulkanOctreeTraverser {
                         // Also enqueue children so any ready child chunks can be rendered.
                         int parentMesh = nodeData.getNodeGeometry(nodeId);
                         if (parentMesh >= 1) {
-                            outVisibleSections.add(parentMesh);
+                            this.emitVisibleSection(outVisibleSections, parentMesh, pos);
                         } else {
                             for (int c = 0; c < childCount; c++) {
                                 this.queue.add(childPtr + c);
@@ -332,7 +348,7 @@ public class VulkanOctreeTraverser {
                         // Atomic LOD substitution fallback: render parent geometry while children are incomplete
                         int parentMesh = nodeData.getNodeGeometry(nodeId);
                         if (parentMesh >= 1) {
-                            outVisibleSections.add(parentMesh);
+                            this.emitVisibleSection(outVisibleSections, parentMesh, pos);
                         } else {
                             // If parent lacks geometry, queue children anyway to show whatever is available
                             for (int c = 0; c < childCount; c++) {
@@ -352,14 +368,14 @@ public class VulkanOctreeTraverser {
                     // Render self as fallback while children are building so no gaps appear
                     int meshId = nodeData.getNodeGeometry(nodeId);
                     if (meshId >= 1) {
-                        outVisibleSections.add(meshId);
+                        this.emitVisibleSection(outVisibleSections, meshId, pos);
                     }
                 }
             } else {
                 // Leaf or reached finest level
                 int meshId = nodeData.getNodeGeometry(nodeId);
                 if (meshId >= 1) {
-                    outVisibleSections.add(meshId);
+                    this.emitVisibleSection(outVisibleSections, meshId, pos);
                 } else if (meshId == NodeManager.NULL_GEOMETRY_ID) {
                     if (
                         !nodeData.isNodeRequestInFlight(nodeId) &&
@@ -376,7 +392,10 @@ public class VulkanOctreeTraverser {
                             if (nodeData.nodeExists(cNodeId)) {
                                 int cMesh = nodeData.getNodeGeometry(cNodeId);
                                 if (cMesh >= 1) {
-                                    outVisibleSections.add(cMesh);
+                                    long cPos = nodeData.nodePosition(cNodeId);
+                                    if (cPos != -1) {
+                                        this.emitVisibleSection(outVisibleSections, cMesh, cPos);
+                                    }
                                 }
                             }
                         }
@@ -384,7 +403,58 @@ public class VulkanOctreeTraverser {
                 }
             }
         }
+        this.computeSkirtMasks();
         return outVisibleSections.size();
+    }
+
+    private void emitVisibleSection(IntArrayList outVisibleSections, int meshId, long pos) {
+        outVisibleSections.add(meshId);
+        this.visiblePositions.add(pos);
+        this.visiblePosSet.add(pos);
+        this.markFinerCoverage(WorldEngine.getLevel(pos), WorldEngine.getX(pos), WorldEngine.getY(pos), WorldEngine.getZ(pos), false);
+    }
+
+    private void markFinerCoverage(int lvl, int x, int y, int z, boolean includeSelf) {
+        int startLvl = includeSelf ? lvl : (lvl + 1);
+        for (int aLvl = startLvl; aLvl <= 4; aLvl++) {
+            int shift = aLvl - lvl;
+            this.finerCoverageSet.add(WorldEngine.getWorldSectionId(aLvl, x >> shift, y >> shift, z >> shift));
+        }
+    }
+
+    private void computeSkirtMasks() {
+        int count = this.visiblePositions.size();
+        for (int i = 0; i < count; i++) {
+            long pos = this.visiblePositions.getLong(i);
+            int lvl = WorldEngine.getLevel(pos);
+            if (lvl != 1) {
+                this.lastSkirtMasks.add(0);
+                continue;
+            }
+            int x = WorldEngine.getX(pos);
+            int y = WorldEngine.getY(pos);
+            int z = WorldEngine.getZ(pos);
+            int mask = 0;
+            if (this.isFinerNeighbor(lvl, x, y, z - 1)) mask |= 1;
+            if (this.isFinerNeighbor(lvl, x, y, z + 1)) mask |= 2;
+            if (this.isFinerNeighbor(lvl, x - 1, y, z)) mask |= 4;
+            if (this.isFinerNeighbor(lvl, x + 1, y, z)) mask |= 8;
+            this.lastSkirtMasks.add(mask);
+        }
+    }
+
+    private boolean isFinerNeighbor(int lvl, int nx, int ny, int nz) {
+        long neighborPos = WorldEngine.getWorldSectionId(lvl, nx, ny, nz);
+        if (this.visiblePosSet.contains(neighborPos)) {
+            return false;
+        }
+        for (int aLvl = lvl + 1; aLvl <= 4; aLvl++) {
+            int shift = aLvl - lvl;
+            if (this.visiblePosSet.contains(WorldEngine.getWorldSectionId(aLvl, nx >> shift, ny >> shift, nz >> shift))) {
+                return false;
+            }
+        }
+        return this.finerCoverageSet.contains(neighborPos);
     }
 
     private boolean isFullyInsideVanilla(

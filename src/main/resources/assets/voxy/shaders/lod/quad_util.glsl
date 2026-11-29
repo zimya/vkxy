@@ -30,6 +30,7 @@ struct QuadData {
     uint axis;
     uint face;
     uint modelFlags;
+    bool isSkirt;
     //Used for computing the 4 corners of the quad
     vec3 basePoint;
     vec2 quadSizeAddin;
@@ -125,12 +126,15 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     uint face = extractFace(rawQuad);
     uint modelId = extractStateId(rawQuad);
     BlockModel model = modelData[modelId];
-    uint faceData = model.faceData[face];
+    bool isFluid = modelIsFluid(model);
+    bool isSkirt = isFluid && lodLevel > 0u && face >= 2u && extractIsSkirt(rawQuad);
+    uint attrFace = isSkirt ? 1u : face;
+    uint faceData = model.faceData[attrFace];
     ivec2 quadSize = extractSize(rawQuad);
 
     if (generateAttributes) {
-        quad.attributeData.x = makeQuadFlags(faceData, modelId, quadSize, model, face);
-        quad.attributeData.yzw = makeRemainingAttributes(model, rawQuad, lodLevel, face);
+        quad.attributeData.x = makeQuadFlags(faceData, modelId, quadSize, model, attrFace);
+        quad.attributeData.yzw = makeRemainingAttributes(model, rawQuad, lodLevel, attrFace);
     }
 
     vec4 faceSize = getFaceSize(faceData);
@@ -139,19 +143,35 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     #endif
     vec3 quadStart = extractPos(rawQuad);
     float depthOffset = extractFaceIndentation(faceData);
-    quadStart += swizzelDataAxis(face>>1, vec3(faceSize.xz, mix(depthOffset, 1-depthOffset, float(face&1u))));
+    if (isSkirt) {
+        // Bridge the vertical quantization gap from coarse fluid top down by 0.5 coarse voxels (lodScale * 0.5 blocks)
+        float skirtBottomOffset = 0.5 - (depthOffset / lodScale);
+        if ((face >> 1) == 1u) {
+            quadStart += vec3(faceSize.x, skirtBottomOffset, float(face & 1u));
+            quad.quadSizeAddin = vec2(faceSize.y + float(quadSize.x - 1), 0.5);
+            quad.uvCorner = vec2(faceSize.x, 0.25);
+        } else {
+            quadStart += vec3(float(face & 1u), skirtBottomOffset, faceSize.z);
+            quad.quadSizeAddin = vec2(0.5, faceSize.w + float(quadSize.y - 1));
+            quad.uvCorner = vec2(0.25, faceSize.z);
+        }
+    } else {
+        float localDepthOffset = (isFluid && face == 1u) ? (depthOffset / lodScale) : depthOffset;
+        quadStart += swizzelDataAxis(face>>1, vec3(faceSize.xz, mix(localDepthOffset, 1-localDepthOffset, float(face&1u))));
+        #ifdef USE_SINGLE_TRI
+        quad.quadSizeAddin = (faceSize.yw + (quadSize - 1)*2);
+        #else
+        quad.quadSizeAddin = faceSize.yw + quadSize - 1;
+        #endif
+        quad.uvCorner = faceSize.xz;
+    }
 
     quad.lodScale = lodScale;
     quad.axis = face>>1;
     quad.face = face;
     quad.modelFlags = model.flagsA;
+    quad.isSkirt = isSkirt;
     quad.basePoint = (quadStart*lodScale)+vec3(baseSection<<5);
-    #ifdef USE_SINGLE_TRI
-    quad.quadSizeAddin = (faceSize.yw + (quadSize - 1)*2);
-    #else
-    quad.quadSizeAddin = faceSize.yw + quadSize - 1;
-    #endif
-    quad.uvCorner = faceSize.xz;
 }
 
 vec3 getQuadCornerPoint(in QuadData quad, uint cornerId) {

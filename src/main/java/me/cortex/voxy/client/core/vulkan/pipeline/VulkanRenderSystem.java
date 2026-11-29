@@ -224,7 +224,11 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         );
 
         if (visibleCount > 0) {
-            this.sectionRenderer.updateVisibleSections(this.activeSectionIds.elements(), visibleCount);
+            this.sectionRenderer.updateVisibleSections(
+                    this.activeSectionIds.elements(),
+                    this.traverser.getLastSkirtMasks().elements(),
+                    visibleCount
+            );
             this.sectionRenderer.buildDrawCalls(visibleCount);
         } else {
             this.sectionRenderer.clearDrawCalls();

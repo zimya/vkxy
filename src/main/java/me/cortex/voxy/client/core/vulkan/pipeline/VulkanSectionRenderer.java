@@ -112,15 +112,20 @@ public class VulkanSectionRenderer {
     }
 
     public void updateVisibleSections(int[] activeSectionIds, int count) {
+        updateVisibleSections(activeSectionIds, null, count);
+    }
+
+    public void updateVisibleSections(int[] activeSectionIds, int[] skirtMasks, int count) {
         FrameData frame = this.frames[this.frameIndex];
         frame.sectionCount = count;
 
-        // Update indirect lookup buffer for current frame with active section IDs
+        // Update indirect lookup buffer for current frame with active section IDs and 4-bit boundary skirt masks
         long ptr = frame.indirectLookupBuffer.map();
         org.lwjgl.system.MemoryUtil.memPutInt(ptr, count);
         ptr += 4;
         for (int i = 0; i < count; i++) {
-            org.lwjgl.system.MemoryUtil.memPutInt(ptr, activeSectionIds[i]);
+            int packed = (activeSectionIds[i] & 0x0FFFFFFF) | ((skirtMasks != null ? (skirtMasks[i] & 0xF) : 0) << 28);
+            org.lwjgl.system.MemoryUtil.memPutInt(ptr, packed);
             ptr += 4;
         }
     }

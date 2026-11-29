@@ -55,6 +55,18 @@ void main() {
     uvec2 pos = positionBuffer[gl_BaseInstance];
     setupQuad(quad, quadData[uint(gl_VertexID)>>2], pos, true);
 
+    if (quad.isSkirt) {
+        uint skirtMask = getSkirtMask(pos);
+        if (quad.face < 2u || (skirtMask & (1u << (quad.face - 2u))) == 0u) {
+            gl_Position = vec4(0.0, 0.0, -1.0, 1.0);
+            #ifndef USE_NV_BARRY
+            uv = vec2(0.0);
+            #endif
+            interData = uvec4(0u);
+            return;
+        }
+    }
+
     uint cornerId = gl_VertexID&3;
     vec3 cornerPoint = getQuadCornerPoint(quad, cornerId);
     camRelPos = cornerPoint - cameraSubPos;

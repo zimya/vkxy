@@ -5,6 +5,10 @@ uint getLoDLevel(uvec2 packedPos) {
     return packedPos.x>>28;
 }
 
+uint getSkirtMask(uvec2 packedPos) {
+    return packedPos.y & 0xFu;
+}
+
 ivec3 getLoDPosition(uvec2 packedPos) {
     int y = ((int(packedPos.x)<<4)>>24);
     int x = (int(packedPos.y)<<4)>>8;

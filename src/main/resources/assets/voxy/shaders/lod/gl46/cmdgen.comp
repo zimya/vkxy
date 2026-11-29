@@ -52,7 +52,9 @@ void main() {
     if (gl_GlobalInvocationID.x >= sectionCount) {
         return;
     }
-    uint sectionId = indirectLookup[gl_GlobalInvocationID.x];
+    uint lookupVal = indirectLookup[gl_GlobalInvocationID.x];
+    uint sectionId = lookupVal & 0x0FFFFFFFu;
+    uint skirtMask = lookupVal >> 28u;
     SectionMeta meta = sectionData[sectionId];
     uint detail = extractDetail(meta);
     ivec3 ipos = extractPosition(meta);
@@ -78,7 +80,9 @@ void main() {
         ivec3 relative = ipos-(baseSectionPos>>detail);
         uint drawId = gl_GlobalInvocationID.x;
 
-        positionBuffer[drawId] = extractRawPos(meta);
+        uvec2 rawPos = extractRawPos(meta);
+        rawPos.y = (rawPos.y & ~0xFu) | (skirtMask & 0xFu);
+        positionBuffer[drawId] = rawPos;
         uvec4 counts = meta.b;
 
         //TODO implicit command merging

@@ -357,6 +357,7 @@ public class RenderDataFactory {
     }
 
     private static final long LM = (0xFFL<<55);
+    private static final long SKIRT_QUAD_BIT = 1L << 63;
 
     private static boolean shouldMeshNonOpaqueBlockFace(int face, long quad, long meta, long neighborQuad, long neighborMeta) {
         if (((quad^neighborQuad)&(0xFFFFL<<26))==0 && (DISABLE_CULL_SAME_OCCLUDES || ModelQueries.cullsSame(meta))) return false;//This is a hack, if the neigbor and this are the same, dont mesh the face// TODO: FIXME
@@ -476,6 +477,40 @@ public class RenderDataFactory {
             return this.sectionData[(((y + 1) * 32 + z) * 32 + x) * 2] & LM;
         }
         return (this.neighboringFaces[32 * 32 * 3 + z * 32 + x] & (0xFFL << 56)) >>> 1;
+    }
+
+    private boolean isFluidTopExposed(int x, int y, int z, int selfFluidModelId) {
+        if (y < 31) {
+            int p = (y + 1) * 32 + z;
+            if (((this.opaqueMasks[p] >>> x) & 1) != 0) {
+                return false;
+            }
+            if (((this.fluidMasks[p] >>> x) & 1) != 0) {
+                int sidx = (p * 32 + x) * 2;
+                long aboveA = this.sectionData[sidx];
+                long aboveAm = this.sectionData[sidx + 1];
+                int aboveModelId = (int) ((aboveA >> 26) & 0xFFFF);
+                if (ModelQueries.containsFluid(aboveAm)) {
+                    aboveModelId = this.modelMan.getFluidClientStateId(aboveModelId);
+                }
+                return aboveModelId != selfFluidModelId;
+            }
+            return true;
+        }
+        long aboveId = this.neighboringFaces[32 * 32 * 3 + z * 32 + x];
+        int aboveBlock = Mapper.getBlockId(aboveId);
+        if (aboveBlock == 0) {
+            return true;
+        }
+        int cid = this.modelMan.getModelId(aboveBlock);
+        long meta = this.modelMan.getModelMetadataFromClientId(cid);
+        if (ModelQueries.isFullyOpaque(meta)) {
+            return false;
+        }
+        if (ModelQueries.containsFluid(meta)) {
+            cid = this.modelMan.getFluidClientStateId(cid);
+        }
+        return cid != selfFluidModelId;
     }
 
     private void generateYZOpaqueOuterGeometry(int axis) {
@@ -694,6 +729,9 @@ public class RenderDataFactory {
                             A &= ~0b110L; A |= getQuadTyping(Am);
                         }
 
+                        long light = ((neighborId & (0xFFL << 56)) >>> 1);
+                        boolean isSkirt = false;
+
                         //Check and test if can cull W.R.T neighbor
                         if (Mapper.getBlockId(neighborId) != 0) {//Not air
                             int modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
@@ -701,27 +739,39 @@ public class RenderDataFactory {
                             if (ModelQueries.containsFluid(meta)) {
                                 modelId = this.modelMan.getFluidClientStateId(modelId);
                             }
+                            boolean culled = false;
                             if (ModelQueries.cullsSame(Am)) {
                                 if (modelId == ((A>>26)&0xFFFF)) {
-                                    this.blockMesher.skip(1);
-                                    continue;
+                                    culled = true;
                                 }
                             }
 
-                            if (CHECK_NEIGHBOR_FACE_OCCLUSION) {
+                            if (!culled && CHECK_NEIGHBOR_FACE_OCCLUSION) {
                                 if (ModelQueries.faceOccludes(meta, (axis << 1) | (1 - side))) {
+                                    culled = true;
+                                }
+                            }
+
+                            if (culled) {
+                                if (axis == 1 && this.currentLodLevel == 1 && this.isFluidTopExposed(index, other, layer, (int) ((A >> 26) & 0xFFFF))) {
+                                    light = this.getVoxelAboveLight(index, other, layer);
+                                    isSkirt = true;
+                                } else {
                                     this.blockMesher.skip(1);
                                     continue;
                                 }
                             }
                         }
 
-                        this.blockMesher.putNext(applyQuadLight(
+                        long emitted = applyQuadLight(
                                 (side == 0 ? 0L : 1L) |
                                 (A&~LM) |
-                                ((neighborId&(0xFFL<<56))>>>1),
-                                Am)
-                        );
+                                light,
+                                Am);
+                        if (isSkirt) {
+                            emitted |= SKIRT_QUAD_BIT;
+                        }
+                        this.blockMesher.putNext(emitted);
                     }
                 }
                 this.blockMesher.endRow();
@@ -1360,22 +1410,27 @@ public class RenderDataFactory {
                         }
                     }
 
+                    long lightData = ((neighborId&(0xFFL<<56))>>>1);//A;
+                    boolean isSkirt = false;
+                    if (!oki && this.currentLodLevel == 1 && this.isFluidTopExposed(0, y, z, (int) ((A >> 26) & 0xFFFF))) {
+                        oki = true;
+                        lightData = this.getVoxelAboveLight(0, y, z);
+                        isSkirt = true;
+                    }
+
                     if (oki) {
                         ma.skip(skipA); skipA = 0;
 
-                        //TODO: LIGHTING
-                        long lightData = ((neighborId&(0xFFL<<56))>>>1);//A;
-                        //if (!ModelQueries.faceUsesSelfLighting(Am, facingForward|(axis*2))) {//TODO: check this is right
-                        //    lighter = this.sectionData[bi];
-                        //}
-
-                        ma.putNext(applyQuadLight(
+                        long emitted = applyQuadLight(
                                 0L |
                                 (A&~LM) |
                                 lightData,
                                 Am
-                                )
                         );
+                        if (isSkirt) {
+                            emitted |= SKIRT_QUAD_BIT;
+                        }
+                        ma.putNext(emitted);
                     } else {skipA++;}
                 } else {skipA++;}
 
@@ -1395,6 +1450,9 @@ public class RenderDataFactory {
                         int fluidId = this.modelMan.getFluidClientStateId(modelId);
                         A |= Integer.toUnsignedLong(fluidId)<<26;
                         Am = this.modelMan.getModelMetadataFromClientId(fluidId);
+
+                        //Update quad typing info to be the fluid type
+                        A &= ~0b110L; A |= getQuadTyping(Am);
                     }
 
 
@@ -1424,22 +1482,27 @@ public class RenderDataFactory {
                         }
                     }
 
+                    long lightData = ((neighborId&(0xFFL<<56))>>>1);//A;
+                    boolean isSkirt = false;
+                    if (!oki && this.currentLodLevel == 1 && this.isFluidTopExposed(31, y, z, (int) ((A >> 26) & 0xFFFF))) {
+                        oki = true;
+                        lightData = this.getVoxelAboveLight(31, y, z);
+                        isSkirt = true;
+                    }
+
                     if (oki) {
                         mb.skip(skipB); skipB = 0;
 
-                        //TODO: LIGHTING
-                        long lightData = ((neighborId&(0xFFL<<56))>>>1);//A;
-                        //if (!ModelQueries.faceUsesSelfLighting(Am, facingForward|(axis*2))) {//TODO: check this is right
-                        //    lighter = this.sectionData[bi];
-                        //}
-
-                        mb.putNext(applyQuadLight(
+                        long emitted = applyQuadLight(
                                 1L |
                                 (A&~LM) |
                                 lightData,
                                 Am
-                                )
                         );
+                        if (isSkirt) {
+                            emitted |= SKIRT_QUAD_BIT;
+                        }
+                        mb.putNext(emitted);
                     } else {skipB++;}
                 } else {skipB++;}
             }

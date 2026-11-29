@@ -38,7 +38,7 @@ void main() {
         return;
     }
     uint drawId = translucentCommandData[gl_GlobalInvocationID.x+TRANSLUCENT_WRITE_BASE];
-    SectionMeta meta = sectionData[indirectLookup[drawId]];
+    SectionMeta meta = sectionData[indirectLookup[drawId] & 0x0FFFFFFFu];
     uint detail = extractDetail(meta);
 
     uvec3 rel = abs(extractPosition(meta)-(baseSectionPos>>detail));
