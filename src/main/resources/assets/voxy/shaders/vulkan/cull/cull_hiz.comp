@@ -53,6 +53,114 @@ layout(push_constant) uniform PushConstants {
     uint isHiZReady;
 };
 
+const float NEAR_CLIP_W = 0.05;
+
+float clipPlaneDist(vec4 v, int plane) {
+    if (plane == 0) return v.w - NEAR_CLIP_W;
+    if (plane == 1) return v.x + v.w;
+    if (plane == 2) return v.w - v.x;
+    if (plane == 3) return v.y + v.w;
+    return v.w - v.y;
+}
+
+bool clipAndProjectBox(vec4 C[8], out vec3 outMinBB, out vec3 outMaxBB) {
+    bool allBehind = true;
+    bool allInFront = true;
+    for (int i = 0; i < 8; i++) {
+        if (C[i].w >= NEAR_CLIP_W) {
+            allBehind = false;
+        } else {
+            allInFront = false;
+        }
+    }
+    if (allBehind) {
+        return false;
+    }
+
+    if (allInFront) {
+        vec3 minBB = vec3(1e30);
+        vec3 maxBB = vec3(-1e30);
+        for (int i = 0; i < 8; i++) {
+            vec3 ndc = C[i].xyz / C[i].w;
+            vec3 scr = vec3(ndc.xy * 0.5 + 0.5, ndc.z);
+            minBB = min(minBB, scr);
+            maxBB = max(maxBB, scr);
+        }
+        if (maxBB.x < 0.0 || minBB.x > 1.0 || maxBB.y < 0.0 || minBB.y > 1.0) {
+            return false;
+        }
+        if (minBB.x >= 0.0 && maxBB.x <= 1.0 && minBB.y >= 0.0 && maxBB.y <= 1.0) {
+            outMinBB = minBB;
+            outMaxBB = maxBB;
+            return true;
+        }
+    }
+
+    // Clip all 6 faces of the AABB against the near plane and 4 screen edges
+    const int FACES[24] = int[24](
+        0, 2, 6, 4,
+        1, 3, 7, 5,
+        0, 1, 5, 4,
+        2, 3, 7, 6,
+        0, 1, 3, 2,
+        4, 5, 7, 6
+    );
+
+    outMinBB = vec3(1e30);
+    outMaxBB = vec3(-1e30);
+    bool anyVert = false;
+
+    for (int f = 0; f < 6; f++) {
+        vec4 poly[10];
+        poly[0] = C[FACES[f * 4 + 0]];
+        poly[1] = C[FACES[f * 4 + 1]];
+        poly[2] = C[FACES[f * 4 + 2]];
+        poly[3] = C[FACES[f * 4 + 3]];
+        int cnt = 4;
+
+        for (int p = 0; p < 5; p++) {
+            if (cnt == 0) break;
+            vec4 nextPoly[10];
+            int nextCnt = 0;
+            vec4 a = poly[cnt - 1];
+            float da = clipPlaneDist(a, p);
+            for (int k = 0; k < cnt; k++) {
+                vec4 b = poly[k];
+                float db = clipPlaneDist(b, p);
+                if (db >= 0.0) {
+                    if (da < 0.0 && nextCnt < 10) {
+                        float t = da / (da - db);
+                        nextPoly[nextCnt++] = mix(a, b, t);
+                    }
+                    if (nextCnt < 10) {
+                        nextPoly[nextCnt++] = b;
+                    }
+                } else if (da >= 0.0 && nextCnt < 10) {
+                    float t = da / (da - db);
+                    nextPoly[nextCnt++] = mix(a, b, t);
+                }
+                a = b;
+                da = db;
+            }
+            for (int k = 0; k < nextCnt; k++) {
+                poly[k] = nextPoly[k];
+            }
+            cnt = nextCnt;
+        }
+
+        for (int k = 0; k < cnt; k++) {
+            vec4 v = poly[k];
+            vec3 ndc = v.xyz / max(v.w, NEAR_CLIP_W);
+            vec3 scr = vec3(clamp(ndc.xy * 0.5 + 0.5, vec2(0.0), vec2(1.0)), ndc.z);
+            outMinBB = min(outMinBB, scr);
+            outMaxBB = max(outMaxBB, scr);
+            anyVert = true;
+        }
+    }
+
+    return anyVert;
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= count) {
@@ -96,8 +204,8 @@ void main() {
     vec3 camRelMin = basePos + minOffset - cameraSubPos;
     vec3 camRelMax = basePos + maxOffset - cameraSubPos;
 
-    // Check if camera is inside bounding box
-    if (all(lessThanEqual(camRelMin, vec3(0.0))) && all(greaterThanEqual(camRelMax, vec3(0.0)))) {
+    // Check if camera is inside or immediately adjacent to bounding box (including near-plane margin)
+    if (all(lessThanEqual(camRelMin, vec3(0.1))) && all(greaterThanEqual(camRelMax, vec3(-0.1)))) {
         visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
         atomicAdd(visibleQuads, sectionQuads);
         atomicAdd(visibleSections, 1);
@@ -117,36 +225,9 @@ void main() {
     P[6] = MVP * vec4(bMin.x, bMax.y, bMax.z, 1.0);
     P[7] = MVP * vec4(bMax.x, bMax.y, bMax.z, 1.0);
 
-    // If any point is near or behind the near plane, don't cull
-    bool nearClip = false;
-    for (int i = 0; i < 8; i++) {
-        if (P[i].w <= 0.05) {
-            nearClip = true;
-            break;
-        }
-    }
-    if (nearClip) {
-        visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
-        atomicAdd(visibleQuads, sectionQuads);
-        atomicAdd(visibleSections, 1);
-        return;
-    }
-
-    vec3 screen[8];
-    for (int i = 0; i < 8; i++) {
-        vec3 ndc = P[i].xyz / P[i].w;
-        screen[i] = vec3(ndc.xy * 0.5 + 0.5, ndc.z);
-    }
-
-    vec3 minBB = screen[0];
-    vec3 maxBB = screen[0];
-    for (int i = 1; i < 8; i++) {
-        minBB = min(minBB, screen[i]);
-        maxBB = max(maxBB, screen[i]);
-    }
-
-    if (maxBB.x < 0.0 || minBB.x > 1.0 || maxBB.y < 0.0 || minBB.y > 1.0) {
-        // Frustum culled
+    vec3 minBB, maxBB;
+    if (!clipAndProjectBox(P, minBB, maxBB)) {
+        // Frustum culled (completely behind near plane or outside screen)
         visibilityData[sid] = previous & 0x7fffffffu;
         atomicAdd(culledQuads, sectionQuads);
         atomicAdd(culledSections, 1);
@@ -178,41 +259,40 @@ void main() {
     prevP[6] = prevMVP * vec4(prevBMin.x, prevBMax.y, prevBMax.z, 1.0);
     prevP[7] = prevMVP * vec4(prevBMax.x, prevBMax.y, prevBMax.z, 1.0);
 
-    bool prevNearClip = false;
-    for (int i = 0; i < 8; i++) {
-        if (prevP[i].w <= 0.05) {
-            prevNearClip = true;
-            break;
+    vec3 minBB_prev, maxBB_prev;
+    if (isCameraMoving != 0u) {
+        // While moving/rotating, only cull against previous Hi-Z if all 8 corners were inside the previous viewport
+        for (int i = 0; i < 8; i++) {
+            if (prevP[i].w <= 0.05) {
+                visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
+                atomicAdd(visibleQuads, sectionQuads);
+                atomicAdd(visibleSections, 1);
+                return;
+            }
         }
-    }
-    // If it was near-clipped or behind camera in previous frame, cannot cull
-    if (prevNearClip) {
-        visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
-        atomicAdd(visibleQuads, sectionQuads);
-        atomicAdd(visibleSections, 1);
-        return;
-    }
-
-    vec3 prevScreen[8];
-    for (int i = 0; i < 8; i++) {
-        vec3 ndc = prevP[i].xyz / prevP[i].w;
-        prevScreen[i] = vec3(ndc.xy * 0.5 + 0.5, ndc.z);
-    }
-
-    vec3 minBB_prev = prevScreen[0];
-    vec3 maxBB_prev = prevScreen[0];
-    for (int i = 1; i < 8; i++) {
-        minBB_prev = min(minBB_prev, prevScreen[i]);
-        maxBB_prev = max(maxBB_prev, prevScreen[i]);
-    }
-
-    // If it was even partially off-screen in the previous frame (e.g. rotated into view),
-    // last frame's Hi-Z depth buffer has incomplete/missing occluder data for it -> MUST RENDER
-    if (minBB_prev.x < 0.0 || maxBB_prev.x > 1.0 || minBB_prev.y < 0.0 || maxBB_prev.y > 1.0) {
-        visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
-        atomicAdd(visibleQuads, sectionQuads);
-        atomicAdd(visibleSections, 1);
-        return;
+        minBB_prev = vec3(1e30);
+        maxBB_prev = vec3(-1e30);
+        for (int i = 0; i < 8; i++) {
+            vec3 ndc = prevP[i].xyz / prevP[i].w;
+            vec3 scr = vec3(ndc.xy * 0.5 + 0.5, ndc.z);
+            minBB_prev = min(minBB_prev, scr);
+            maxBB_prev = max(maxBB_prev, scr);
+        }
+        if (minBB_prev.x < 0.0 || maxBB_prev.x > 1.0 || minBB_prev.y < 0.0 || maxBB_prev.y > 1.0) {
+            visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
+            atomicAdd(visibleQuads, sectionQuads);
+            atomicAdd(visibleSections, 1);
+            return;
+        }
+    } else {
+        // When camera is stationary, clip AABB against near plane and viewport edges so partially
+        // clipped or near-plane-straddling sections are still tested accurately against Hi-Z.
+        if (!clipAndProjectBox(prevP, minBB_prev, maxBB_prev)) {
+            visibilityData[sid] = (frameId & 0x7fffffffu) | (uint(wasVisibleLastFrame) << 31u);
+            atomicAdd(visibleQuads, sectionQuads);
+            atomicAdd(visibleSections, 1);
+            return;
+        }
     }
 
     minBB_prev.xy = clamp(minBB_prev.xy, vec2(0.0), vec2(1.0));
@@ -250,11 +330,11 @@ void main() {
         }
     }
 
-    // In Reverse-Z:
-    // occluderDepth is from previous frame.
-    // maxBB_prev.z is the closest point of the section in previous frame.
-    // A small conservative margin prevents self-occlusion precision issues and disocclusion popping.
-    float margin = (isCameraMoving != 0u) ? 0.0001 : 0.000005;
+    // In Reverse-Z (z ≈ near / d), a fixed NDC margin grows quadratically in world distance (~360m at 1900m).
+    // Scale the conservative margin proportionally to maxBB_prev.z so far underground sections are culled accurately.
+    float margin = (isCameraMoving != 0u)
+            ? max(1e-6, maxBB_prev.z * 0.01)
+            : max(1e-7, maxBB_prev.z * 0.002);
     bool isOccluded = hasSamples && (occluderDepth > maxBB_prev.z + margin);
 
     if (!isOccluded) {
