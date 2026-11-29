@@ -61,6 +61,7 @@ public class RenderDataFactory {
     private int maxZ;
 
     private int quadCount = 0;
+    private int currentLodLevel = 0;
 
     private final OccupancySet occupancy;
 
@@ -457,6 +458,26 @@ public class RenderDataFactory {
         }
     }
 
+    private boolean isVoxelTopExposed(int x, int y, int z) {
+        if (y < 31) {
+            return ((this.opaqueMasks[(y + 1) * 32 + z] >>> x) & 1) == 0;
+        }
+        long aboveId = this.neighboringFaces[32 * 32 * 3 + z * 32 + x];
+        int aboveBlock = Mapper.getBlockId(aboveId);
+        if (aboveBlock == 0) {
+            return true;
+        }
+        int cid = this.modelMan.getModelId(aboveBlock);
+        return !ModelQueries.isFullyOpaque(this.modelMan.getModelMetadataFromClientId(cid));
+    }
+
+    private long getVoxelAboveLight(int x, int y, int z) {
+        if (y < 31) {
+            return this.sectionData[(((y + 1) * 32 + z) * 32 + x) * 2] & LM;
+        }
+        return (this.neighboringFaces[32 * 32 * 3 + z * 32 + x] & (0xFFL << 56)) >>> 1;
+    }
+
     private void generateYZOpaqueOuterGeometry(int axis) {
         this.blockMesher.doAuxiliaryFaceOffset = false;
         //Hacky generate section side faces (without check neighbor section)
@@ -492,24 +513,30 @@ public class RenderDataFactory {
                         long A = this.sectionData[idx * 2];
                         long selfMeta = this.sectionData[idx * 2 +1];
 
+                        long light = (neighborId & (0xFFL << 56)) >>> 1;
                         int nib = Mapper.getBlockId(neighborId);
                         if (nib != 0) {//Not air
                             //FIXME need to use selfMeta to check for if it can be culled against this block
 
                             int cid = this.modelMan.getModelId(nib);
                             long meta = this.modelMan.getModelMetadataFromClientId(cid);
-                            if (ModelQueries.isFullyOpaque(meta)) {//Dont mesh this face
-                                this.blockMesher.skip(1);
-                                continue;
-                            }
+                            boolean culled = ModelQueries.isFullyOpaque(meta);
 
                             //This very funnily causes issues when not combined with meshing non full opaque geometry
                             //TODO:FIXME, when non opaque geometry is added
-                            if (CHECK_NEIGHBOR_FACE_OCCLUSION) {
+                            if (!culled && CHECK_NEIGHBOR_FACE_OCCLUSION) {
                                 boolean culls = false;
                                 culls |= cid==((A>>26)&0xFFFF)&&ModelQueries.cullsSame(meta);
                                 culls |= ModelQueries.faceOccludes(meta, (axis << 1) | (1 - side));
-                                if (culls) {
+                                culled = culls;
+                            }
+
+                            if (culled) {
+                                // Keep top-exposed horizontal boundary faces on coarse LoDs so vertical
+                                // quantization steps between LoD levels do not expose sky gaps.
+                                if (axis == 1 && this.currentLodLevel > 0 && this.isVoxelTopExposed(index, other, layer)) {
+                                    light = this.getVoxelAboveLight(index, other, layer);
+                                } else {
                                     this.blockMesher.skip(1);
                                     continue;
                                 }
@@ -521,7 +548,7 @@ public class RenderDataFactory {
                         this.blockMesher.putNext(applyQuadLight(
                                 ((side == 0) ? 0L : 1L) |
                                 (A&~LM) |
-                                ((neighborId & (0xFFL << 56)) >>> 1),
+                                light,
                                 selfMeta
                                 )
                         );
@@ -1058,6 +1085,7 @@ public class RenderDataFactory {
                 if ((msk & 1) != 0) {//-x
                     long neighborId = this.neighboringFaces[i];
                     boolean oki = true;
+                    long light = (neighborId & (0xFFL << 56)) >>> 1;
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
                         long meta = this.modelMan.getModelMetadataFromClientId(this.modelMan.getModelId(Mapper.getBlockId(neighborId)));
                         if (ModelQueries.isFullyOpaque(meta)) {
@@ -1067,6 +1095,10 @@ public class RenderDataFactory {
                             oki = false;
                         }
                     }
+                    if (!oki && this.currentLodLevel > 0 && this.isVoxelTopExposed(0, y, z)) {
+                        oki = true;
+                        light = this.getVoxelAboveLight(0, y, z);
+                    }
                     if (oki) {
                         ma.skip(skipA); skipA = 0;
                         long A = this.sectionData[(i<<5) * 2];
@@ -1074,7 +1106,7 @@ public class RenderDataFactory {
                         ma.putNext(applyQuadLight(
                                 0L |
                                 (A&~LM) |
-                                ((neighborId&(0xFFL<<56))>>>1),
+                                light,
                                 Am
                                 )
                         );
@@ -1084,6 +1116,7 @@ public class RenderDataFactory {
                 if ((msk & (1<<31)) != 0) {//+x
                     long neighborId = this.neighboringFaces[i+32*32];
                     boolean oki = true;
+                    long light = (neighborId & (0xFFL << 56)) >>> 1;
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
                         long meta = this.modelMan.getModelMetadataFromClientId(this.modelMan.getModelId(Mapper.getBlockId(neighborId)));
                         if (ModelQueries.isFullyOpaque(meta)) {
@@ -1093,6 +1126,10 @@ public class RenderDataFactory {
                             oki = false;
                         }
                     }
+                    if (!oki && this.currentLodLevel > 0 && this.isVoxelTopExposed(31, y, z)) {
+                        oki = true;
+                        light = this.getVoxelAboveLight(31, y, z);
+                    }
                     if (oki) {
                         mb.skip(skipB); skipB = 0;
                         long A = this.sectionData[(i*32+31) * 2];
@@ -1100,7 +1137,7 @@ public class RenderDataFactory {
                         mb.putNext(applyQuadLight(
                                 1L |
                                 (A&~LM) |
-                                ((neighborId&(0xFFL<<56))>>>1),
+                                light,
                                 Am
                                 )
                         );
@@ -1698,6 +1735,7 @@ public class RenderDataFactory {
         //We must reset _everything_ that could have changed as we dont exactly know the state due to how the model id exception
         // throwing system works
         this.quadCount = 0;
+        this.currentLodLevel = section.lvl;
 
         {//Reset all the block meshes
             this.blockMesher.reset();
