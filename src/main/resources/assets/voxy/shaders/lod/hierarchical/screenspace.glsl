@@ -42,6 +42,7 @@ bool checkPointInView(vec4 point) {
 vec3 _minBB = vec3(0.0f);
 vec3 _maxBB = vec3(0.0f);
 bool _frustumCulled = false;
+bool _anyBehindNear = false;
 
 float _screenSize = 0.0f;
 
@@ -56,6 +57,7 @@ void setupScreenspace(in UnpackedNode node) {
     //TODO: Need to do aabb size for the nodes, it must be an overesimate of all the children
 
     node22 = node;
+    _anyBehindNear = false;
     /*
     Transform transform = transforms[getTransformIndex(node)];
 
@@ -84,15 +86,14 @@ void setupScreenspace(in UnpackedNode node) {
     vec4 P011 = Axis[1] + P001;
     vec4 P111 = Axis[1] + P101;
 
-    //vec4 P000 = MVP * vec4(basePos, 1);
-    //vec4 P100 = MVP * vec4(basePos+vec3(1,0,0)*(32<<node.lodLevel), 1);
-    //vec4 P001 = MVP * vec4(basePos+vec3(0,0,1)*(32<<node.lodLevel), 1);
-    //vec4 P101 = MVP * vec4(basePos+vec3(1,0,1)*(32<<node.lodLevel), 1);
-    //vec4 P010 = MVP * vec4(basePos+vec3(0,1,0)*(32<<node.lodLevel), 1);
-    //vec4 P110 = MVP * vec4(basePos+vec3(1,1,0)*(32<<node.lodLevel), 1);
-    //vec4 P011 = MVP * vec4(basePos+vec3(0,1,1)*(32<<node.lodLevel), 1);
-    //vec4 P111 = MVP * vec4(basePos+vec3(1,1,1)*(32<<node.lodLevel), 1);
-
+    #ifdef VULKAN
+    if (P000.w <= 0.05f || P100.w <= 0.05f || P001.w <= 0.05f || P101.w <= 0.05f ||
+        P010.w <= 0.05f || P110.w <= 0.05f || P011.w <= 0.05f || P111.w <= 0.05f) {
+        _anyBehindNear = true;
+        _screenSize = 1.0f;
+        return;
+    }
+    #endif
 
     //Perspective divide + convert to screenspace (i.e. range 0->1 if within viewport)
     vec3 p000 = NDC2SCREEN(P000.xyz/P000.w);
@@ -150,12 +151,32 @@ bool outsideFrustum() {
 }
 
 bool isCulledByHiz() {
+    #ifdef VULKAN
+    // In Vulkan, Hi-Z is from the previous frame: skip when Hi-Z is not ready, camera is moving, or node straddles near plane
+    if ((uint(hizInfo.w) & 1u) == 0u || (uint(hizInfo.w) & 2u) != 0u || _anyBehindNear) {
+        return false;
+    }
+    #endif
+
     //if (node22.lodLevel!=0) return false;
 
     //Things start breaking down if the area is the entire scree, no idea why, just abort if we hit this case
     //if ((maxBB.xy-minBB.xy)==vec2(1.0f)) return false;
     if (any(lessThan(abs(_maxBB.xy-_minBB.xy-vec2(1.0f)), vec2(0.000001f)))) return false;
 
+    #ifdef VULKAN
+    ivec2 ssize = hizInfo.xy;
+    vec2 size = (_maxBB.xy - _minBB.xy) * vec2(ssize);
+    float miplevel = floor(log2(max(max(size.x, size.y), 1.0f))) - 1.0f;
+    miplevel = clamp(miplevel, 0.0f, float(max(0, hizInfo.z - 1)));
+    int ml = int(miplevel);
+    ssize = max(ivec2(1), ssize >> ml);
+    ivec2 mnbb = clamp(ivec2(floor(_minBB.xy * vec2(ssize))), ivec2(0), ssize - 1);
+    ivec2 mxbb = clamp(ivec2(ceil(_maxBB.xy * vec2(ssize))), mnbb, ssize - 1);
+    if ((mxbb.x - mnbb.x) > 8 || (mxbb.y - mnbb.y) > 8) {
+        return false;
+    }
+    #else
     ivec2 ssize = ivec2(packedHizSize>>16,packedHizSize&0xFFFF);
     vec2 size = (_maxBB.xy-_minBB.xy)*ssize;
     float miplevel = log2(max(max(size.x, size.y),1));
@@ -168,6 +189,7 @@ bool isCulledByHiz() {
     ssize = max(ivec2(1), ssize>>ml);
     ivec2 mxbb = min(ivec2(ceil(_maxBB.xy*ssize)),ssize-1);
     ivec2 mnbb = ivec2(floor(_minBB.xy*ssize));
+    #endif
 
     float pointSample = (NEAR*3.0f)-1.0f;
     //float pointSample2 = 0.0f;
@@ -186,7 +208,12 @@ bool isCulledByHiz() {
     #else
     depthTestAgainst = _minBB.z;
     #endif
+    #ifdef VULKAN
+    float margin = max(1e-6f, depthTestAgainst * 0.002f);
+    return pointSample > (depthTestAgainst + margin);
+    #else
     return DEPTH_SCALAR_COMPARE_EQUAL(pointSample,depthTestAgainst);
+    #endif
 }
 
 

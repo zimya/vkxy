@@ -244,6 +244,10 @@ public class VulkanComputePipeline implements AutoCloseable {
         VK12.vkCmdDispatchIndirect(cb, indirectBuffer, offset);
     }
 
+    public void dispatchIndirect(VkCommandBuffer cb, VulkanBuffer indirectBuffer, long offset) {
+        VK12.vkCmdDispatchIndirect(cb, indirectBuffer.vkBuffer(), offset);
+    }
+
     public long pipeline() {
         return this.pipeline;
     }

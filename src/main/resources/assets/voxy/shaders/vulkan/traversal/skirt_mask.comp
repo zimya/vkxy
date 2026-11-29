@@ -1,0 +1,97 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+#import <voxy:lod/section.glsl>
+
+layout(binding = 0, std430) readonly restrict buffer SectionBuffer {
+    SectionMeta sectionData[];
+};
+
+layout(binding = 1, std430) restrict buffer IndirectLookupBuffer {
+    uint sectionCount;
+    uint indirectLookup[];
+};
+
+layout(binding = 2, std430) readonly restrict buffer SkirtHashKeys {
+    uint skirtHashKeys[];
+};
+
+layout(binding = 3, std430) readonly restrict buffer SkirtHashFlags {
+    uint skirtHashFlags[];
+};
+
+layout(push_constant) uniform PushConstants {
+    ivec3 camSecPos;
+};
+
+#define SKIRT_FLAG_VISIBLE 1u
+#define SKIRT_FLAG_FINER   2u
+
+uint hashKey32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint encodeSkirtKey(uint lvl, ivec3 pos) {
+    if (lvl == 0u || lvl > 4u) return 0u;
+    ivec3 rel = pos - (camSecPos >> int(lvl));
+    if (abs(rel.y) >= 64 || abs(rel.x) >= 1024 || abs(rel.z) >= 1024) {
+        return 0u;
+    }
+    return ((lvl & 7u) << 29u)
+         | (uint(rel.y + 64) << 22u)
+         | (uint(rel.x + 1024) << 11u)
+         | uint(rel.z + 1024);
+}
+
+uint lookupSkirtFlags(uint key) {
+    if (key == 0u) return 0u;
+    uint slot = hashKey32(key) & SKIRT_HASH_MASK;
+    for (uint probe = 0u; probe < 32u; probe++) {
+        uint k = skirtHashKeys[slot];
+        if (k == key) return skirtHashFlags[slot];
+        if (k == 0u) return 0u;
+        slot = (slot + 1u) & SKIRT_HASH_MASK;
+    }
+    return 0u;
+}
+
+bool isFinerNeighbor(ivec3 nPos) {
+    uint nFlags = lookupSkirtFlags(encodeSkirtKey(1u, nPos));
+    if ((nFlags & SKIRT_FLAG_VISIBLE) != 0u) {
+        return false;
+    }
+    for (uint aLvl = 2u; aLvl <= 4u; aLvl++) {
+        uint aFlags = lookupSkirtFlags(encodeSkirtKey(aLvl, nPos >> int(aLvl - 1u)));
+        if ((aFlags & SKIRT_FLAG_VISIBLE) != 0u) {
+            return false;
+        }
+    }
+    return (nFlags & SKIRT_FLAG_FINER) != 0u;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= sectionCount) {
+        return;
+    }
+    uint meshId = indirectLookup[idx] & 0x0FFFFFFFu;
+    SectionMeta meta = sectionData[meshId];
+    uint detail = extractDetail(meta);
+    if (detail != 1u) {
+        indirectLookup[idx] = meshId;
+        return;
+    }
+    ivec3 pos = extractPosition(meta);
+    uint mask = 0u;
+    if (isFinerNeighbor(pos + ivec3(0, 0, -1))) mask |= 1u;
+    if (isFinerNeighbor(pos + ivec3(0, 0,  1))) mask |= 2u;
+    if (isFinerNeighbor(pos + ivec3(-1, 0, 0))) mask |= 4u;
+    if (isFinerNeighbor(pos + ivec3( 1, 0, 0))) mask |= 8u;
+    indirectLookup[idx] = meshId | (mask << 28u);
+}

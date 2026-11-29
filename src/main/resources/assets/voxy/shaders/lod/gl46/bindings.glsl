@@ -60,7 +60,10 @@ layout(binding = SECTION_METADATA_BUFFER_BINDING, std430) readonly restrict buff
 #endif
 
 #ifdef INDIRECT_SECTION_LOOKUP_BINDING
-layout(binding = INDIRECT_SECTION_LOOKUP_BINDING, std430) readonly restrict buffer IndirectSectionLookupBuffer {
+#ifndef INDIRECT_SECTION_LOOKUP_ACCESS
+#define INDIRECT_SECTION_LOOKUP_ACCESS readonly
+#endif
+layout(binding = INDIRECT_SECTION_LOOKUP_BINDING, std430) INDIRECT_SECTION_LOOKUP_ACCESS restrict buffer IndirectSectionLookupBuffer {
     uint sectionCount;
     uint indirectLookup[];
 };

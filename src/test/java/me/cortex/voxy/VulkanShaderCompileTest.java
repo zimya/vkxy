@@ -11,7 +11,7 @@ public class VulkanShaderCompileTest {
     public static void main(String[] args) {
         System.out.println("Testing prep.comp...");
         String prepSrc = ShaderLoader.parse("voxy:lod/gl46/prep.comp");
-        ByteBuffer spvPrep = VulkanSpirvCompiler.compile("prep.comp", prepSrc, VulkanSpirvCompiler.STAGE_COMPUTE, Map.of());
+        ByteBuffer spvPrep = VulkanSpirvCompiler.compile("prep.comp", prepSrc, VulkanSpirvCompiler.STAGE_COMPUTE, Map.of("VULKAN_INDIRECT", "1"));
         System.out.println("prep.comp compiled successfully! Bytes: " + spvPrep.remaining());
 
         System.out.println("Testing cmdgen.comp...");
@@ -137,5 +137,40 @@ public class VulkanShaderCompileTest {
             System.err.println("cull_hiz.comp failed: " + e.getMessage());
             e.printStackTrace();
         }
+
+        System.out.println("Testing traversal_dev.comp (Vulkan)...");
+        String travSrc = ShaderLoader.parse("voxy:lod/hierarchical/traversal_dev.comp");
+        Map<String, String> travDefines = new HashMap<>();
+        travDefines.put("USE_REVERSE_Z", "1");
+        travDefines.put("USE_ZERO_ONE_DEPTH", "1");
+        travDefines.put("MAX_ITERATIONS", "5");
+        travDefines.put("LOCAL_SIZE_BITS", "5");
+        travDefines.put("MAX_REQUEST_QUEUE_SIZE", "50");
+        travDefines.put("MAX_QUEUE_SIZE", "200000");
+        travDefines.put("SKIRT_HASH_MASK", "524287u");
+        travDefines.put("HIZ_BINDING", "0");
+        travDefines.put("SCENE_UNIFORM_BINDING", "1");
+        travDefines.put("REQUEST_QUEUE_BINDING", "2");
+        travDefines.put("RENDER_QUEUE_BINDING", "3");
+        travDefines.put("NODE_DATA_BINDING", "4");
+        travDefines.put("NODE_QUEUE_META_BINDING", "5");
+        travDefines.put("NODE_QUEUE_SOURCE_BINDING", "6");
+        travDefines.put("NODE_QUEUE_SINK_BINDING", "7");
+        travDefines.put("RENDER_TRACKER_BINDING", "8");
+        travDefines.put("VANILLA_BITMAP_BINDING", "9");
+        travDefines.put("SKIRT_HASH_KEYS_BINDING", "10");
+        travDefines.put("SKIRT_HASH_FLAGS_BINDING", "11");
+        ByteBuffer spvTrav = VulkanSpirvCompiler.compile("traversal_dev.comp", travSrc, VulkanSpirvCompiler.STAGE_COMPUTE, travDefines);
+        System.out.println("traversal_dev.comp compiled successfully! Bytes: " + spvTrav.remaining());
+
+        System.out.println("Testing node_scatter.comp...");
+        String scatterSrc = ShaderLoader.parse("voxy:vulkan/traversal/node_scatter.comp");
+        ByteBuffer spvScatter = VulkanSpirvCompiler.compile("node_scatter.comp", scatterSrc, VulkanSpirvCompiler.STAGE_COMPUTE, Map.of());
+        System.out.println("node_scatter.comp compiled successfully! Bytes: " + spvScatter.remaining());
+
+        System.out.println("Testing skirt_mask.comp...");
+        String skirtSrc = ShaderLoader.parse("voxy:vulkan/traversal/skirt_mask.comp");
+        ByteBuffer spvSkirt = VulkanSpirvCompiler.compile("skirt_mask.comp", skirtSrc, VulkanSpirvCompiler.STAGE_COMPUTE, Map.of("SKIRT_HASH_MASK", "524287u"));
+        System.out.println("skirt_mask.comp compiled successfully! Bytes: " + spvSkirt.remaining());
     }
 }

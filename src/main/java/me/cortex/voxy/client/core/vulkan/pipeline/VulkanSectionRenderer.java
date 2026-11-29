@@ -31,6 +31,7 @@ public class VulkanSectionRenderer {
         int maxOpaqueDrawCount = 0;
         int maxTranslucentDrawCount = 0;
         int sectionCount = 0;
+        boolean hasGpuCounts = false;
 
         FrameData(VulkanBridge bridge, int maxSections) {
             this.drawCallBuffer = VulkanBuffer.createDeviceStorage(bridge, (long) TOTAL_DRAW_COUNT * 20,
@@ -111,6 +112,18 @@ public class VulkanSectionRenderer {
         return this.frameIndex;
     }
 
+    public VulkanBuffer getIndirectLookupBuffer(int frameIndex) {
+        return this.frames[Math.floorMod(frameIndex, FRAMES_IN_FLIGHT)].indirectLookupBuffer;
+    }
+
+    public boolean hasOpaqueDraws() {
+        return this.frames[this.frameIndex].maxOpaqueDrawCount > 0;
+    }
+
+    public boolean hasTranslucentDraws() {
+        return this.frames[this.frameIndex].maxTranslucentDrawCount > 0;
+    }
+
     public void updateVisibleSections(int[] activeSectionIds, int count) {
         updateVisibleSections(activeSectionIds, null, count);
     }
@@ -130,37 +143,95 @@ public class VulkanSectionRenderer {
         }
     }
 
-    public void buildDrawCalls(int sectionCount) {
+    public void buildDrawCalls(VkCommandBuffer cb, int sectionCount) {
         FrameData frame = this.frames[this.frameIndex];
         if (sectionCount <= 0) {
-            frame.maxOpaqueDrawCount = 0;
-            frame.maxTranslucentDrawCount = 0;
+            clearDrawCalls();
             return;
         }
 
-        // Compute maximum potential indirect draws for current active sections
         frame.maxOpaqueDrawCount = Math.min(sectionCount * 7, OPAQUE_DRAW_COUNT);
         frame.maxTranslucentDrawCount = Math.min(sectionCount, TRANSLUCENT_DRAW_COUNT);
+        frame.hasGpuCounts = false;
 
-        VkCommandBuffer cb = this.bridge.beginTransientCommandBuffer(this.frameIndex);
-        try {
-            this.culler.dispatchCulling(cb, sectionCount,
-                    this.viewport.getUniformBuffer(this.frameIndex),
-                    frame.drawCallBuffer,
-                    frame.drawCountCallBuffer,
-                    this.geometryData.getMetadataBuffer(),
-                    this.visibilityBuffer,
-                    frame.indirectLookupBuffer,
-                    frame.positionScratchBuffer,
-                    frame.distanceCountBuffer,
-                    this.hiZBuffer,
-                    frame.statisticsBuffer
-            );
-        } finally {
-            this.bridge.endAndSubmitTransientCommandBuffer(cb, this.frameIndex);
+        this.culler.dispatchCulling(cb, sectionCount,
+                frame.maxOpaqueDrawCount,
+                frame.maxTranslucentDrawCount,
+                this.viewport.getUniformBuffer(this.frameIndex),
+                frame.drawCallBuffer,
+                frame.drawCountCallBuffer,
+                this.geometryData.getMetadataBuffer(),
+                this.visibilityBuffer,
+                frame.indirectLookupBuffer,
+                frame.positionScratchBuffer,
+                frame.distanceCountBuffer,
+                this.hiZBuffer,
+                frame.statisticsBuffer
+        );
+
+        readPreviousStatistics();
+    }
+
+    public void buildDrawCallsIndirect(VkCommandBuffer cb,
+                                       int maxSectionCount,
+                                       int maxPossibleSections,
+                                       VulkanBuffer skirtHashKeys,
+                                       VulkanBuffer skirtHashFlags,
+                                       int camSecX, int camSecY, int camSecZ) {
+        FrameData frame = this.frames[this.frameIndex];
+        if (maxPossibleSections <= 0) {
+            clearDrawCalls();
+            return;
         }
 
-        // Asynchronously read back statistics from the PREVIOUS frame (which has finished GPU work)
+        frame.sectionCount = maxPossibleSections;
+        int opaqueCap = Math.min(maxPossibleSections * 7, OPAQUE_DRAW_COUNT);
+        int translucentCap = Math.min(maxPossibleSections, TRANSLUCENT_DRAW_COUNT);
+
+        // On macOS/MoltenVK, vkCmdDrawIndexedIndirect CPU-encodes up to maxOpaqueDrawCount draws.
+        // Bound the indirect draw count using this slot's completed N-2 GPU counts plus headroom,
+        // falling back to full capacity during startup or rapid camera snaps / zoom-outs.
+        if (frame.hasGpuCounts && !this.viewport.isSnapBoostActive()) {
+            frame.drawCountCallBuffer.invalidate(0, 24);
+            long dcPtr = frame.drawCountCallBuffer.map();
+            int prevOpaque = Math.max(0, org.lwjgl.system.MemoryUtil.memGetInt(dcPtr + 12));
+            int prevTranslucent = Math.max(0, org.lwjgl.system.MemoryUtil.memGetInt(dcPtr + 16));
+            frame.indirectLookupBuffer.invalidate(0, 4);
+            int prevVisible = Math.max(0, org.lwjgl.system.MemoryUtil.memGetInt(frame.indirectLookupBuffer.map()));
+
+            int estOpaque = Math.max(prevOpaque * 2 + 2048, prevVisible * 4 + 2048);
+            int estTranslucent = Math.max(prevTranslucent * 2 + 256, prevVisible + 256);
+            frame.maxOpaqueDrawCount = Math.min(opaqueCap, estOpaque);
+            frame.maxTranslucentDrawCount = Math.min(translucentCap, estTranslucent);
+        } else {
+            frame.maxOpaqueDrawCount = opaqueCap;
+            frame.maxTranslucentDrawCount = translucentCap;
+        }
+        frame.hasGpuCounts = true;
+
+        this.culler.dispatchCullingIndirect(cb, maxSectionCount,
+                frame.maxOpaqueDrawCount,
+                frame.maxTranslucentDrawCount,
+                this.viewport.getUniformBuffer(this.frameIndex),
+                frame.drawCallBuffer,
+                frame.drawCountCallBuffer,
+                this.geometryData.getMetadataBuffer(),
+                this.visibilityBuffer,
+                frame.indirectLookupBuffer,
+                frame.positionScratchBuffer,
+                frame.distanceCountBuffer,
+                this.hiZBuffer,
+                frame.statisticsBuffer,
+                skirtHashKeys,
+                skirtHashFlags,
+                camSecX, camSecY, camSecZ
+        );
+
+        readPreviousStatistics();
+    }
+
+    private void readPreviousStatistics() {
+        // Asynchronously read back statistics from the PREVIOUS frame (N-2, guaranteed finished on GPU)
         FrameData prevFrame = this.frames[(this.frameIndex + 1) % FRAMES_IN_FLIGHT];
         prevFrame.statisticsBuffer.invalidate(0, 24);
         long sPtr = prevFrame.statisticsBuffer.map();
@@ -178,6 +249,7 @@ public class VulkanSectionRenderer {
         frame.maxOpaqueDrawCount = 0;
         frame.maxTranslucentDrawCount = 0;
         frame.sectionCount = 0;
+        frame.hasGpuCounts = false;
         this.totalQuads = 0;
         this.visibleQuads = 0;
         this.culledQuads = 0;
@@ -219,9 +291,9 @@ public class VulkanSectionRenderer {
         return this.cullPercentage;
     }
 
-    public void renderOpaque(VkCommandBuffer cb, long lightmapView, long lightmapSampler, int sectionCount) {
+    public void renderOpaque(VkCommandBuffer cb, long lightmapView, long lightmapSampler) {
         FrameData frame = this.frames[this.frameIndex];
-        if (sectionCount <= 0 || frame.maxOpaqueDrawCount <= 0) return;
+        if (frame.maxOpaqueDrawCount <= 0) return;
 
         this.terrainPipeline.bindAndDraw(cb, false,
                 this.viewport.getUniformBuffer(this.frameIndex),
@@ -242,9 +314,14 @@ public class VulkanSectionRenderer {
         );
     }
 
-    public void renderTranslucent(VkCommandBuffer cb, long lightmapView, long lightmapSampler, int sectionCount) {
+    public void renderOpaque(VkCommandBuffer cb, long lightmapView, long lightmapSampler, int sectionCount) {
+        if (sectionCount <= 0) return;
+        renderOpaque(cb, lightmapView, lightmapSampler);
+    }
+
+    public void renderTranslucent(VkCommandBuffer cb, long lightmapView, long lightmapSampler) {
         FrameData frame = this.frames[this.frameIndex];
-        if (sectionCount <= 0 || frame.maxTranslucentDrawCount <= 0) return;
+        if (frame.maxTranslucentDrawCount <= 0) return;
 
         this.terrainPipeline.bindAndDraw(cb, true,
                 this.viewport.getUniformBuffer(this.frameIndex),
@@ -263,6 +340,11 @@ public class VulkanSectionRenderer {
                 (long) OPAQUE_DRAW_COUNT * 20L,
                 frame.maxTranslucentDrawCount
         );
+    }
+
+    public void renderTranslucent(VkCommandBuffer cb, long lightmapView, long lightmapSampler, int sectionCount) {
+        if (sectionCount <= 0) return;
+        renderTranslucent(cb, lightmapView, lightmapSampler);
     }
 
     public void free() {

@@ -36,6 +36,19 @@ public class VoxyConfig {
     public String fogMode;
     public boolean dontUseSodiumBuilderThreads = false;
     public String ssaoMode;
+    public boolean gpuTraversal = true;
+
+    public boolean isGpuTraversalEnabled() {
+        String cpuProp = System.getProperty("voxy.vulkan.cpuTraversal");
+        if (cpuProp != null) {
+            return !"true".equalsIgnoreCase(cpuProp);
+        }
+        String gpuProp = System.getProperty("voxy.vulkan.gpuTraversal");
+        if (gpuProp != null) {
+            return !"false".equalsIgnoreCase(gpuProp);
+        }
+        return this.gpuTraversal;
+    }
 
     public SSAO.SSAOMode getSSAOMode() {
         var DEFAULT = SSAO.SSAOMode.AUTO;

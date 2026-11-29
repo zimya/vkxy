@@ -32,6 +32,8 @@ public class VulkanViewport {
     public final Matrix4f prevProjection = new Matrix4f();
     public double prevCameraX, prevCameraY, prevCameraZ;
     public boolean prevValid = false;
+    private boolean lastCameraMoving = true;
+    private int snapBoostFrames = 4;
 
     public VulkanViewport(VulkanBridge bridge) {
         for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
@@ -74,6 +76,7 @@ public class VulkanViewport {
 
         // Detect camera rotation, movement, or FOV change (zoom)
         boolean isCameraMoving = true;
+        boolean snapBoost = !this.prevValid;
         if (this.prevValid) {
             org.joml.Vector3f currForward = view.positiveZ(new org.joml.Vector3f()).negate();
             org.joml.Vector3f prevForward = this.prevModelView.positiveZ(new org.joml.Vector3f()).negate();
@@ -88,6 +91,12 @@ public class VulkanViewport {
             float rotThreshold = 1.0f - (0.00002f / (zoomFactor * zoomFactor));
 
             isCameraMoving = (viewDot < rotThreshold) || (distSq > 0.0025) || (fovDiff > 0.0005f);
+            snapBoost = (viewDot < 0.99f) || (proj.m11() < this.prevProjection.m11() * 0.92f) || (distSq > 16.0);
+        }
+        if (snapBoost) {
+            this.snapBoostFrames = 4;
+        } else if (this.snapBoostFrames > 0) {
+            this.snapBoostFrames--;
         }
 
         // Upload to current frame's uniform buffer to avoid overwriting in-flight GPU data
@@ -183,6 +192,7 @@ public class VulkanViewport {
         MemoryUtil.memPutInt(ptr, 0); ptr += 4; // pad1
 
         // Update previous state for next frame
+        this.lastCameraMoving = isCameraMoving;
         this.prevTranslatedMVP.set(translatedMVP);
         this.prevSection.set(this.section);
         this.prevInnerTranslation.set(this.innerTranslation);
@@ -234,6 +244,14 @@ public class VulkanViewport {
 
     public VulkanBuffer getUniformBuffer(int frameIndex) {
         return this.uniformBuffers[Math.floorMod(frameIndex, FRAMES_IN_FLIGHT)];
+    }
+
+    public boolean isCameraMoving() {
+        return this.lastCameraMoving;
+    }
+
+    public boolean isSnapBoostActive() {
+        return this.snapBoostFrames > 0;
     }
 
     public void free() {

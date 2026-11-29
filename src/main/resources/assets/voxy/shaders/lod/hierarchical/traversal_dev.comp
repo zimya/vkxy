@@ -7,6 +7,27 @@ layout(local_size_x=LOCAL_SIZE) in;//, local_size_y=1
 
 #import <voxy:lod/frustum.glsl>
 
+#ifdef VULKAN
+layout(binding = SCENE_UNIFORM_BINDING, std140) uniform SceneUniform {
+    mat4 MVP;
+    ivec4 camSecAndHizSize;   // xyz = camSecPos, w = packedHizSize
+    vec4 camSubSecAndMinSSS;  // xyz = camSubSecPos, w = minSSS
+    Frustum frustum;
+    uint renderQueueMaxSize;
+    uint frameId;
+    uint requestQueueSize;
+    float renderDistance;     // maxDistSq
+    vec4 lodParams;           // x = factorSq, y = maxDist1Sq, z = maxDist2Sq, w = maxDist3Sq
+    ivec4 vanillaChunkInfo;   // x = originChunkX, y = originChunkZ, z = gridDim, w = vanillaRd
+    ivec4 vanillaVertAndCam;  // x = camSecY, y = safeVertSections, z = camChunkX, w = camChunkZ
+    vec4 vanillaDistParams;   // x = safeHorizSq, y = vanillaRdSq, z = 0, w = 0
+    ivec4 hizInfo;            // x = hizWidth, y = hizHeight, z = hizLevels, w = flags (bit0=isHiZReady, bit1=isCameraMoving)
+};
+#define camSecPos (camSecAndHizSize.xyz)
+#define packedHizSize uint(camSecAndHizSize.w)
+#define camSubSecPos (camSubSecAndMinSSS.xyz)
+#define minSSS (camSubSecAndMinSSS.w)
+#else
 layout(binding = SCENE_UNIFORM_BINDING, std140) uniform SceneUniform {
     mat4 MVP;
     ivec3 camSecPos;
@@ -19,6 +40,7 @@ layout(binding = SCENE_UNIFORM_BINDING, std140) uniform SceneUniform {
     uint requestQueueSize;
     float renderDistance;
 };
+#endif
 
 #import <voxy:lod/hierarchical/queue.glsl>
 #import <voxy:lod/hierarchical/node.glsl>
@@ -39,6 +61,124 @@ layout(binding = RENDER_QUEUE_BINDING, std430) restrict buffer renderQueueStruct
 layout(binding = RENDER_TRACKER_BINDING, std430) restrict writeonly buffer renderTrackerArray {
     uint[] lastRenderFrame;
 };
+
+#ifdef VULKAN
+layout(binding = VANILLA_BITMAP_BINDING, std430) restrict readonly buffer VanillaChunkBitmap {
+    uint vanillaChunkBitmap[];
+};
+
+layout(binding = SKIRT_HASH_KEYS_BINDING, std430) restrict buffer SkirtHashKeys {
+    uint skirtHashKeys[];
+};
+
+layout(binding = SKIRT_HASH_FLAGS_BINDING, std430) restrict buffer SkirtHashFlags {
+    uint skirtHashFlags[];
+};
+
+#define SKIRT_FLAG_VISIBLE 1u
+#define SKIRT_FLAG_FINER   2u
+
+uint hashKey32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint encodeSkirtKey(uint lvl, ivec3 pos) {
+    if (lvl == 0u || lvl > 4u) return 0u;
+    ivec3 rel = pos - (camSecPos >> int(lvl));
+    if (abs(rel.y) >= 64 || abs(rel.x) >= 1024 || abs(rel.z) >= 1024) {
+        return 0u;
+    }
+    return ((lvl & 7u) << 29u)
+         | (uint(rel.y + 64) << 22u)
+         | (uint(rel.x + 1024) << 11u)
+         | uint(rel.z + 1024);
+}
+
+void insertSkirtFlag(uint key, uint flagBits) {
+    if (key == 0u) return;
+    uint slot = hashKey32(key) & SKIRT_HASH_MASK;
+    for (uint probe = 0u; probe < 32u; probe++) {
+        uint prev = atomicCompSwap(skirtHashKeys[slot], 0u, key);
+        if (prev == 0u || prev == key) {
+            atomicOr(skirtHashFlags[slot], flagBits);
+            return;
+        }
+        slot = (slot + 1u) & SKIRT_HASH_MASK;
+    }
+}
+
+bool isVanillaChunkLoaded(int cx, int cz) {
+    int camCX = vanillaVertAndCam.z;
+    int camCZ = vanillaVertAndCam.w;
+    int vanillaRd = vanillaChunkInfo.w;
+    if (abs(cx - camCX) > vanillaRd || abs(cz - camCZ) > vanillaRd) {
+        return false;
+    }
+    int lx = cx - vanillaChunkInfo.x;
+    int lz = cz - vanillaChunkInfo.y;
+    int gridDim = vanillaChunkInfo.z;
+    if (lx < 0 || lx >= gridDim || lz < 0 || lz >= gridDim) {
+        return false;
+    }
+    uint bitIdx = uint(lz * gridDim + lx);
+    return (vanillaChunkBitmap[bitIdx >> 5u] & (1u << (bitIdx & 31u))) != 0u;
+}
+
+bool isFullyInsideVanilla(uint lvl, ivec3 pos, vec3 relMin, vec3 relMax) {
+    int vanillaRd = vanillaChunkInfo.w;
+    if (vanillaRd <= 0 || vanillaChunkInfo.z <= 0) return false;
+
+    float dxFar = max(abs(relMin.x), abs(relMax.x));
+    float dzFar = max(abs(relMin.z), abs(relMax.z));
+    if (dxFar * dxFar + dzFar * dzFar > vanillaDistParams.x) {
+        return false;
+    }
+
+    int camSecY = vanillaVertAndCam.x;
+    int safeVertSections = vanillaVertAndCam.y;
+    int minSecY = (pos.y << int(lvl)) << 1;
+    int maxSecY = minSecY + (2 << int(lvl)) - 1;
+    if (abs(minSecY - camSecY) > safeVertSections || abs(maxSecY - camSecY) > safeVertSections) {
+        return false;
+    }
+
+    int minCX = (pos.x << int(lvl)) * 2;
+    int maxCX = minCX + (2 << int(lvl)) - 1;
+    int minCZ = (pos.z << int(lvl)) * 2;
+    int maxCZ = minCZ + (2 << int(lvl)) - 1;
+
+    if (lvl <= 1u) {
+        for (int cx = minCX; cx <= maxCX; cx++) {
+            for (int cz = minCZ; cz <= maxCZ; cz++) {
+                if (!isVanillaChunkLoaded(cx, cz)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    } else {
+        return isVanillaChunkLoaded(minCX, minCZ)
+            && isVanillaChunkLoaded(maxCX, minCZ)
+            && isVanillaChunkLoaded(minCX, maxCZ)
+            && isVanillaChunkLoaded(maxCX, maxCZ);
+    }
+}
+
+bool intersectsVanillaBoundary(uint lvl, vec3 relMin, vec3 relMax) {
+    if (lvl == 0u || vanillaChunkInfo.w <= 0) return false;
+    vec3 dClose = max(vec3(0.0), max(relMin, -relMax));
+    float distClose3DSq = dot(dClose, dClose);
+    vec3 dFar = max(abs(relMin), abs(relMax));
+    float distFar3DSq = dot(dFar, dFar);
+    float vanillaRdSq = vanillaDistParams.y;
+    return distClose3DSq < vanillaRdSq && distFar3DSq > vanillaRdSq;
+}
+#endif
 
 #ifdef HAS_STATISTICS
 layout(binding = STATISTICS_BUFFER_BINDING, std430) restrict buffer statisticsBuffer {
@@ -83,6 +223,14 @@ void enqueueSelfForRender(in UnpackedNode node) {
             if (renderIndex < renderQueueMaxSize) {
                 renderQueue[renderIndex] = getMesh(node);
 
+                #ifdef VULKAN
+                if (node.lodLevel > 0u) {
+                    insertSkirtFlag(encodeSkirtKey(node.lodLevel, node.pos), SKIRT_FLAG_VISIBLE);
+                } else {
+                    insertSkirtFlag(encodeSkirtKey(1u, node.pos >> 1), SKIRT_FLAG_FINER);
+                }
+                #endif
+
                 #ifdef IS_DEBUG
                 debugRenderNodeQueue[atomicAdd(debugRenderNodeQueueIndex, 1)] = node.nodeId;
                 #endif
@@ -121,6 +269,104 @@ void traverse(in UnpackedNode node) {
     atomicAdd(traversalCounts[node.lodLevel], 1);
     #endif
 
+    #ifdef VULKAN
+    vec3 relMin = vec3(((node.pos << node.lodLevel) - camSecPos) << 5) - camSubSecPos;
+    float boxSize = float(32 << node.lodLevel);
+    vec3 relMax = relMin + boxSize;
+    vec3 dClose = max(vec3(0.0), max(relMin, -relMax));
+    float distSq = dot(dClose, dClose);
+    bool cameraNearOrInside = distSq < (boxSize * boxSize * 2.0);
+
+    if (!cameraNearOrInside) {
+        setupScreenspace(node);
+        if (outsideFrustum() || isCulledByHiz()) {
+            return;
+        }
+    }
+
+    if (node.lodLevel < 2u) {
+        lastRenderFrame[getId(node)] = frameId;
+    }
+
+    if (isFullyInsideVanilla(node.lodLevel, node.pos, relMin, relMax)) {
+        if (node.lodLevel == 0u) {
+            insertSkirtFlag(encodeSkirtKey(1u, node.pos >> 1), SKIRT_FLAG_FINER);
+        } else if (node.lodLevel == 1u) {
+            insertSkirtFlag(encodeSkirtKey(1u, node.pos), SKIRT_FLAG_FINER);
+        }
+        return;
+    }
+
+    bool boundaryIntersect = intersectsVanillaBoundary(node.lodLevel, relMin, relMax);
+    bool descend = (node.lodLevel != 0u) && (cameraNearOrInside || boundaryIntersect || (distSq < boxSize * boxSize * lodParams.x));
+    if (descend && !boundaryIntersect) {
+        float maxLODDistSq = renderDistance;
+        if (node.lodLevel == 1u) {
+            maxLODDistSq = lodParams.y;
+        } else if (node.lodLevel == 2u) {
+            maxLODDistSq = lodParams.z;
+        } else if (node.lodLevel == 3u) {
+            maxLODDistSq = lodParams.w;
+        }
+        if (maxLODDistSq >= 0.0f && distSq > maxLODDistSq) {
+            descend = false;
+        }
+    }
+
+    if (descend) {
+        if (hasChildren(node) && !childListIsEmpty(node)) {
+            uint ptr = getChildPtr(node);
+            uint children = getChildCount(node);
+            bool allChildrenReady = true;
+            for (uint c = 0u; c < children; c++) {
+                uint cNodeId = ptr + c;
+                UnpackedNode cNode;
+                uvec4 cRaw = unpackNode(cNode, cNodeId);
+                if (cRaw == uvec4(0xFFFFFFFFu)) {
+                    allChildrenReady = false;
+                    break;
+                }
+                vec3 cRelMin = vec3(((cNode.pos << cNode.lodLevel) - camSecPos) << 5) - camSubSecPos;
+                float cBoxSize = float(32 << cNode.lodLevel);
+                vec3 cRelMax = cRelMin + cBoxSize;
+                if (isFullyInsideVanilla(cNode.lodLevel, cNode.pos, cRelMin, cRelMax)) {
+                    if (cNode.lodLevel == 0u) {
+                        insertSkirtFlag(encodeSkirtKey(1u, cNode.pos >> 1), SKIRT_FLAG_FINER);
+                    } else if (cNode.lodLevel == 1u) {
+                        insertSkirtFlag(encodeSkirtKey(1u, cNode.pos), SKIRT_FLAG_FINER);
+                    }
+                    continue;
+                }
+                if (!hasMesh(cNode) && !hasChildren(cNode)) {
+                    allChildrenReady = false;
+                    addRequest(cNode);
+                }
+            }
+
+            if (allChildrenReady) {
+                enqueueChildren(node);
+            } else if (hasMesh(node) && !isEmptyMesh(node)) {
+                enqueueSelfForRender(node);
+            } else {
+                enqueueChildren(node);
+            }
+        } else {
+            addRequest(node);
+            if (hasMesh(node) && !isEmptyMesh(node)) {
+                enqueueSelfForRender(node);
+            }
+        }
+    } else {
+        if (hasMesh(node)) {
+            enqueueSelfForRender(node);
+        } else {
+            addRequest(node);
+            if (node.lodLevel != 0u && hasChildren(node) && !childListIsEmpty(node)) {
+                enqueueChildren(node);
+            }
+        }
+    }
+    #else
     //Compute screenspace
     setupScreenspace(node);
     //debugDumpNode(node);
@@ -169,6 +415,7 @@ void traverse(in UnpackedNode node) {
             }
         }
     }
+    #endif
 }
 
 void main() {
@@ -176,7 +423,12 @@ void main() {
     if (nodeId != SENTINAL_OUT_OF_BOUNDS) {
         //Fetch + decode node
         UnpackedNode node;
-        unpackNode(node, nodeId);
+        uvec4 raw = unpackNode(node, nodeId);
+        #ifdef VULKAN
+        if (raw == uvec4(0xFFFFFFFFu) || node.lodLevel > 4u) {
+            return;
+        }
+        #endif
 
         //Check if were inside the render distastance before traversince
         if (isWithinRenderDistance(node)) {

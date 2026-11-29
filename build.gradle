@@ -195,7 +195,8 @@ loom {
             ideConfigGenerated(false)
             runDir "run"
             vmArg "-Dvoxy.testWorld=true"
-            ["voxy.testWorld.mode", "voxy.testWorld.view", "voxy.testWorld.shots", "voxy.testWorld.duration"].each { key ->
+            ["voxy.testWorld.mode", "voxy.testWorld.view", "voxy.testWorld.shots", "voxy.testWorld.duration",
+             "voxy.vulkan.cpuTraversal", "voxy.vulkan.gpuTraversal"].each { key ->
                 def val = project.findProperty(key) ?: System.getProperty(key)
                 if (val != null) {
                     vmArg "-D${key}=${val}"

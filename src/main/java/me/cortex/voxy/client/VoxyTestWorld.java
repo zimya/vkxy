@@ -168,8 +168,8 @@ public final class VoxyTestWorld {
 
         if (t % 20 == 0 && t <= activeTicks) {
             Logger.info(String.format(Locale.ROOT,
-                    "Test world tick %d/%d: yaw=%.1f, pitch=%.1f, pos=(%.1f, %.1f, %.1f), voxy=%s",
-                    t, activeTicks, player.getYRot(), player.getXRot(),
+                    "Test world tick %d/%d: fps=%d, yaw=%.1f, pitch=%.1f, pos=(%.1f, %.1f, %.1f), voxy=%s",
+                    t, activeTicks, mc.getFps(), player.getYRot(), player.getXRot(),
                     player.getX(), player.getY(), player.getZ(), collectVoxyDebug()));
         }
 

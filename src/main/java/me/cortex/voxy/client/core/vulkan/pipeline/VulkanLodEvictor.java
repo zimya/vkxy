@@ -31,6 +31,7 @@ public final class VulkanLodEvictor {
     private final IntLinkedOpenHashSet lruFineNodes = new IntLinkedOpenHashSet(8192);
     private int[] nodeLastSeenFrame;
     private int currentFrame = 0;
+    private long gpuLastRenderFramePtr = 0;
 
     public VulkanLodEvictor(NodeManager nodeManager, VulkanGeometryManager geometryManager) {
         this.nodeManager = nodeManager;
@@ -66,6 +67,9 @@ public final class VulkanLodEvictor {
         if (id < 0) return;
         this.ensureCapacity(id);
         this.nodeLastSeenFrame[id] = this.currentFrame;
+        if (this.gpuLastRenderFramePtr != 0 && id < this.nodeManager.maxNodeCount) {
+            org.lwjgl.system.MemoryUtil.memPutInt(this.gpuLastRenderFramePtr + (long) id * 4L, this.currentFrame);
+        }
         long pos = this.nodeManager.getNodeData().nodePosition(id);
         if (pos != -1 && WorldEngine.getLevel(pos) < 2) {
             this.lruFineNodes.addAndMoveToLast(id);
@@ -75,8 +79,11 @@ public final class VulkanLodEvictor {
     private void onMove(int from, int to) {
         if (to < 0) return;
         this.ensureCapacity(to);
-        int seen = (from >= 0 && from < this.nodeLastSeenFrame.length) ? this.nodeLastSeenFrame[from] : this.currentFrame;
+        int seen = getLastSeenFrame(from);
         this.nodeLastSeenFrame[to] = seen;
+        if (this.gpuLastRenderFramePtr != 0 && to < this.nodeManager.maxNodeCount) {
+            org.lwjgl.system.MemoryUtil.memPutInt(this.gpuLastRenderFramePtr + (long) to * 4L, seen);
+        }
         if (this.lruFineNodes.remove(from)) {
             this.lruFineNodes.addAndMoveToLast(to);
         }
@@ -87,6 +94,30 @@ public final class VulkanLodEvictor {
         if (id >= 0 && id < this.nodeLastSeenFrame.length) {
             this.nodeLastSeenFrame[id] = 0;
         }
+        if (this.gpuLastRenderFramePtr != 0 && id >= 0 && id < this.nodeManager.maxNodeCount) {
+            org.lwjgl.system.MemoryUtil.memPutInt(this.gpuLastRenderFramePtr + (long) id * 4L, 0);
+        }
+    }
+
+    public void setGpuLastRenderFramePtr(long ptr) {
+        this.gpuLastRenderFramePtr = ptr;
+    }
+
+    public int getCurrentFrame() {
+        return this.currentFrame;
+    }
+
+    private int getLastSeenFrame(int id) {
+        int cpuSeen = (id >= 0 && id < this.nodeLastSeenFrame.length) ? this.nodeLastSeenFrame[id] : 0;
+        if (this.gpuLastRenderFramePtr != 0 && id >= 0 && id < this.nodeManager.maxNodeCount) {
+            int gpuSeen = org.lwjgl.system.MemoryUtil.memGetInt(this.gpuLastRenderFramePtr + (long) id * 4L);
+            if (gpuSeen > cpuSeen && gpuSeen <= this.currentFrame) {
+                this.ensureCapacity(id);
+                this.nodeLastSeenFrame[id] = gpuSeen;
+                return gpuSeen;
+            }
+        }
+        return cpuSeen;
     }
 
     public void beginFrame() {
@@ -173,7 +204,7 @@ public final class VulkanLodEvictor {
                 continue;
             }
 
-            int lastSeen = id < this.nodeLastSeenFrame.length ? this.nodeLastSeenFrame[id] : 0;
+            int lastSeen = getLastSeenFrame(id);
             boolean recentlySeen = (this.currentFrame - lastSeen) < STALE_GRACE_FRAMES;
             if (recentlySeen || !this.nodeManager.isLeafNode(pos)
                     || isInsideFrustum(frustum, pos, camX, camY, camZ)
@@ -224,8 +255,9 @@ public final class VulkanLodEvictor {
                 continue;
             }
 
-            int lastSeen = id < this.nodeLastSeenFrame.length ? this.nodeLastSeenFrame[id] : 0;
-            if (lastSeen >= this.currentFrame || !this.nodeManager.isLeafNode(pos)
+            int lastSeen = getLastSeenFrame(id);
+            int minActiveFrame = this.gpuLastRenderFramePtr != 0 ? (this.currentFrame - 2) : this.currentFrame;
+            if (lastSeen >= minActiveFrame || !this.nodeManager.isLeafNode(pos)
                     || isInsideFrustum(frustum, pos, camX, camY, camZ)) {
                 this.lruFineNodes.addAndMoveToLast(id);
                 continue;

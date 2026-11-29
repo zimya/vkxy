@@ -59,6 +59,8 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
     private final NodeManager nodeManager;
     private final VulkanLodEvictor lodEvictor;
     private final VulkanOctreeTraverser traverser;
+    private final VulkanGpuTraverser gpuTraverser;
+    private final boolean useGpuTraversal;
     private final RenderGenerationService renderGen;
     private final RenderDistanceTracker renderDistanceTracker;
 
@@ -99,8 +101,16 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         );
 
         this.lodEvictor = new VulkanLodEvictor(this.nodeManager, this.geometryManager);
-        this.traverser = new VulkanOctreeTraverser(this.nodeManager, this.renderGen);
-        this.traverser.setNodeTouchCallback(this.lodEvictor::touchNode);
+        this.useGpuTraversal = VoxyConfig.CONFIG == null || VoxyConfig.CONFIG.isGpuTraversalEnabled();
+        if (this.useGpuTraversal) {
+            this.gpuTraverser = new VulkanGpuTraverser(this.bridge, this.nodeManager, this.renderGen);
+            this.lodEvictor.setGpuLastRenderFramePtr(this.gpuTraverser.getLastRenderFramePointer());
+            this.traverser = null;
+        } else {
+            this.gpuTraverser = null;
+            this.traverser = new VulkanOctreeTraverser(this.nodeManager, this.renderGen);
+            this.traverser.setNodeTouchCallback(this.lodEvictor::touchNode);
+        }
 
         Arrays.stream(world.getMapper().getBiomeEntries()).forEach(this.modelService::addBiome);
         world.getMapper().setBiomeCallback(this.modelService::addBiome);
@@ -127,7 +137,8 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             }
         });
 
-        Logger.info("Vulkan render system initialized successfully with NodeManager and Octree Traversal");
+        Logger.info("Vulkan render system initialized successfully with NodeManager and " +
+                (this.useGpuTraversal ? "GPU Compute Octree Traversal" : "CPU Octree Traversal"));
     }
 
     @Override
@@ -170,11 +181,13 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             }
         }
 
-        this.nodeManager.getNodeUpdates().clear();
+        if (this.gpuTraverser != null) {
+            this.gpuTraverser.processPendingRequests(frameIdx);
+        } else {
+            this.nodeManager.getNodeUpdates().clear();
+        }
 
         this.modelService.tick(100_000_000);
-
-        this.sectionRenderer.getHiZBuffer().updateCoarseDepthGrid(frameIdx);
 
         Minecraft client = Minecraft.getInstance();
         Camera camera = client.gameRenderer.mainCamera();
@@ -247,26 +260,55 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         // Run hierarchical octree traversal with smooth VRAM admission scaling
         boolean hasDeferred = !this.pendingMeshes.isEmpty();
         double admissionScale = this.lodEvictor.computeAdmissionScale(hasDeferred);
-        int visibleCount = this.traverser.traverse(
-                camera, viewMatrix, mcProj, width, height,
-                VoxyConfig.CONFIG.sectionRenderDistance, this.activeSectionIds, admissionScale
-        );
+        VkCommandBuffer cb = this.bridge.getOrCreateActiveCommandBuffer();
 
-        if (visibleCount > 0) {
-            this.sectionRenderer.updateVisibleSections(
-                    this.activeSectionIds.elements(),
-                    this.traverser.getLastSkirtMasks().elements(),
-                    visibleCount
+        org.joml.FrustumIntersection evictorFrustum;
+        if (this.gpuTraverser != null) {
+            int maxRenderQueueSize = this.geometryData.getMaxSectionCount();
+            this.gpuTraverser.dispatchTraversal(
+                    cb, frameIdx, camera, viewMatrix, activeProj,
+                    this.sectionRenderer.getViewport(),
+                    this.sectionRenderer.getHiZBuffer(),
+                    this.sectionRenderer.getIndirectLookupBuffer(frameIdx),
+                    maxRenderQueueSize,
+                    VoxyConfig.CONFIG.sectionRenderDistance,
+                    admissionScale,
+                    this.lodEvictor.getCurrentFrame(),
+                    this.sectionRenderer.getViewport().isCameraMoving()
             );
-            this.sectionRenderer.buildDrawCalls(visibleCount);
+            int maxPossibleSections = Math.min(maxRenderQueueSize, this.geometryManager.getSectionCount());
+            this.sectionRenderer.buildDrawCallsIndirect(
+                    cb, maxRenderQueueSize, maxPossibleSections,
+                    this.gpuTraverser.getSkirtHashKeys(frameIdx),
+                    this.gpuTraverser.getSkirtHashFlags(frameIdx),
+                    this.gpuTraverser.getLastCamSecX(),
+                    this.gpuTraverser.getLastCamSecY(),
+                    this.gpuTraverser.getLastCamSecZ()
+            );
+            evictorFrustum = this.gpuTraverser.getLastFrustum();
         } else {
-            this.sectionRenderer.clearDrawCalls();
+            int visibleCount = this.traverser.traverse(
+                    camera, viewMatrix, mcProj, width, height,
+                    VoxyConfig.CONFIG.sectionRenderDistance, this.activeSectionIds, admissionScale
+            );
+
+            if (visibleCount > 0) {
+                this.sectionRenderer.updateVisibleSections(
+                        this.activeSectionIds.elements(),
+                        this.traverser.getLastSkirtMasks().elements(),
+                        visibleCount
+                );
+                this.sectionRenderer.buildDrawCalls(cb, visibleCount);
+            } else {
+                this.sectionRenderer.clearDrawCalls();
+            }
+            evictorFrustum = this.traverser.getLastFrustum();
         }
 
         // O(1) LRU eviction for outside-frustum fine LODs
         float m11 = Math.abs(activeProj.m11());
         float zoomRatio = Math.max(1.0f, m11 / 1.37f);
-        this.lodEvictor.evict(camX, camY, camZ, zoomRatio, this.traverser.getLastFrustum(), hasDeferred);
+        this.lodEvictor.evict(camX, camY, camZ, zoomRatio, evictorFrustum, hasDeferred);
     }
 
     @Override
@@ -274,15 +316,14 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         VkCommandBuffer cb = this.bridge.extractCommandBuffer(renderPass);
         if (cb == null) return;
 
+        if (!this.sectionRenderer.hasOpaqueDraws()) return;
+
         GpuTextureView lightmapView = Minecraft.getInstance().gameRenderer.levelLightmap();
         GpuSampler sampler = RenderSystem.getSamplerCache().getClampToEdge(com.mojang.renderpearl.api.textures.FilterMode.LINEAR);
         long vkLightmapView = this.bridge.getVkImageView(lightmapView);
         long vkLightmapSampler = this.bridge.getVkSampler(sampler);
 
-        int count = this.activeSectionIds.size();
-        if (count > 0) {
-            this.sectionRenderer.renderOpaque(cb, vkLightmapView, vkLightmapSampler, count);
-        }
+        this.sectionRenderer.renderOpaque(cb, vkLightmapView, vkLightmapSampler);
     }
 
     @Override
@@ -290,15 +331,14 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         VkCommandBuffer cb = this.bridge.extractCommandBuffer(renderPass);
         if (cb == null) return;
 
+        if (!this.sectionRenderer.hasTranslucentDraws()) return;
+
         GpuTextureView lightmapView = Minecraft.getInstance().gameRenderer.levelLightmap();
         GpuSampler sampler = RenderSystem.getSamplerCache().getClampToEdge(com.mojang.renderpearl.api.textures.FilterMode.LINEAR);
         long vkLightmapView = this.bridge.getVkImageView(lightmapView);
         long vkLightmapSampler = this.bridge.getVkSampler(sampler);
 
-        int count = this.activeSectionIds.size();
-        if (count > 0) {
-            this.sectionRenderer.renderTranslucent(cb, vkLightmapView, vkLightmapSampler, count);
-        }
+        this.sectionRenderer.renderTranslucent(cb, vkLightmapView, vkLightmapSampler);
     }
 
     @Override
@@ -358,13 +398,8 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         GpuSampler sampler = RenderSystem.getSamplerCache().getClampToEdge(com.mojang.renderpearl.api.textures.FilterMode.NEAREST);
         long vkDepthSampler = this.bridge.getVkSampler(sampler);
 
-        VkCommandBuffer cb = this.bridge.allocateAndBeginCommandEncoderTransientBuffer();
-        try {
-            this.sectionRenderer.getHiZBuffer().build(cb, vkDepthImage, vkDepthView, vkDepthSampler, width, height, this.sectionRenderer.getFrameIndex());
-        } finally {
-            VK12.vkEndCommandBuffer(cb);
-            this.bridge.executeCommandBuffer(cb);
-        }
+        VkCommandBuffer cb = this.bridge.getOrCreateActiveCommandBuffer();
+        this.sectionRenderer.getHiZBuffer().build(cb, vkDepthImage, vkDepthView, vkDepthSampler, width, height, this.sectionRenderer.getFrameIndex());
     }
 
     @Override
@@ -384,25 +419,16 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         int totalQuads = this.sectionRenderer.getTotalQuads();
         int culledSecs = this.sectionRenderer.getCulledSections();
         int totalSecs = this.sectionRenderer.getTotalSections();
+        var hiz = this.sectionRenderer.getHiZBuffer();
 
-        float[] grid = this.sectionRenderer.getHiZBuffer().getCoarseDepthGrid();
-        float minD = 1.0f, maxD = 0.0f;
-        int nonZero = 0;
-        if (grid != null) {
-            for (float d : grid) {
-                if (d > 0.0f) {
-                    minD = Math.min(minD, d);
-                    maxD = Math.max(maxD, d);
-                    nonZero++;
-                }
-            }
-        }
-        int totalGrid = grid != null ? grid.length : 0;
-
-        debug.add(String.format("Hi-Z Occlusion: %.1f%% culled (%d/%d quads, %d/%d secs, hizRange=[%.4f, %.4f], solid=%d/%d)",
-                cullPct, culledQuads, totalQuads, culledSecs, totalSecs, (nonZero > 0 ? minD : 0f), maxD, nonZero, totalGrid));
-        debug.add("Voxy Vulkan: Vis=" + this.activeSectionIds.size() +
-                ", Culled=" + this.traverser.getLastCulledByVanillaCount() +
+        debug.add(String.format("Hi-Z Occlusion: %.1f%% culled (%d/%d quads, %d/%d secs, hiz=%dx%d/%dmips)",
+                cullPct, culledQuads, totalQuads, culledSecs, totalSecs, hiz.getWidth(), hiz.getHeight(), hiz.getLevels()));
+        int vis = this.gpuTraverser != null ? totalSecs : this.activeSectionIds.size();
+        String extra = this.gpuTraverser != null
+                ? "Mode=GPU"
+                : ("Mode=CPU, Culled=" + this.traverser.getLastCulledByVanillaCount());
+        debug.add("Voxy Vulkan: " + extra +
+                ", Vis=" + vis +
                 ", Top=" + this.nodeManager.getTopLevelNodeIds().size() +
                 ", Geo=" + this.geometryManager.getSectionCount() +
                 ", VRAM=" + (this.geometryManager.getAllocatedBytes() / (1024 * 1024)) + "/" +
@@ -420,6 +446,9 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         this.worldIn.getMapper().setStateCallback(null);
         this.renderGen.shutdown();
         this.modelService.shutdown();
+        if (this.gpuTraverser != null) {
+            this.gpuTraverser.free();
+        }
         this.sectionRenderer.free();
         this.ssao.free();
         this.geometryManager.free();

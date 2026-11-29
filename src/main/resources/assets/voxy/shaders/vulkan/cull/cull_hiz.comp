@@ -163,7 +163,8 @@ bool clipAndProjectBox(vec4 C[8], out vec3 outMinBB, out vec3 outMaxBB) {
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= count) {
+    uint limit = (count == 0xFFFFFFFFu) ? activeSectionCount : count;
+    if (idx >= limit) {
         return;
     }
     uint sid = indirectLookup[idx] & 0x0FFFFFFFu;

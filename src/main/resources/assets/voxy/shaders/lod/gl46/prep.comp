@@ -4,11 +4,27 @@ layout(local_size_x = 1) in;
 
 #define DRAW_COUNT_BUFFER_BINDING 1
 #define INDIRECT_SECTION_LOOKUP_BINDING 2
+#ifdef VULKAN_INDIRECT
+#define INDIRECT_SECTION_LOOKUP_ACCESS
+#endif
 
 #import <voxy:lod/gl46/bindings.glsl>
 
+#ifdef VULKAN_INDIRECT
+layout(push_constant) uniform PushConstants {
+    uint maxSectionCount;
+};
+#endif
+
 void main() {
-    cmdGenDispatchX = ((sectionCount+127)/128);
+    #ifdef VULKAN_INDIRECT
+    uint cnt = min(sectionCount, maxSectionCount);
+    sectionCount = cnt;
+    #else
+    uint cnt = sectionCount;
+    #endif
+
+    cmdGenDispatchX = ((cnt+127)/128);
     cmdGenDispatchY = 1;
     cmdGenDispatchZ = 1;
 
@@ -17,7 +33,7 @@ void main() {
     temporalOpaqueDrawCount = 0;
 
     cullDrawIndirectCommand.count = 6*2*3;
-    cullDrawIndirectCommand.instanceCount = sectionCount;
+    cullDrawIndirectCommand.instanceCount = cnt;
     cullDrawIndirectCommand.firstIndex = (1<<16)*6*2;
     cullDrawIndirectCommand.baseVertex = 0;
     cullDrawIndirectCommand.baseInstance = 0;
