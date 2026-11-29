@@ -189,12 +189,18 @@ loom {
         client {
             programArgs "--graphicsBackend", "vulkan"
         }
-        // ./gradlew runTestWorld : launches 26.3, auto joins the voxy1 world, spins the camera and screenshots
+        // ./gradlew runTestWorld : launches 26.3, auto joins the voxy_test world, runs automated test & screenshots
         testWorld {
             client()
             ideConfigGenerated(false)
             runDir "run"
             vmArg "-Dvoxy.testWorld=true"
+            ["voxy.testWorld.mode", "voxy.testWorld.view", "voxy.testWorld.shots", "voxy.testWorld.duration"].each { key ->
+                def val = project.findProperty(key) ?: System.getProperty(key)
+                if (val != null) {
+                    vmArg "-D${key}=${val}"
+                }
+            }
             programArgs "--graphicsBackend", "vulkan", "--quickPlaySingleplayer", "voxy_test"
         }
     }
@@ -307,7 +313,7 @@ dependencies {
 }
 
 
-def targetJavaVersion = 25
+def targetJavaVersion = 26
 tasks.withType(JavaCompile).configureEach {
     it.options.encoding = "UTF-8"
     it.options.release = targetJavaVersion
