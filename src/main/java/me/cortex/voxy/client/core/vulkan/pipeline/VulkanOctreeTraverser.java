@@ -18,6 +18,8 @@ import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 
+import java.util.function.IntConsumer;
+
 public class VulkanOctreeTraverser {
 
     private static final int MAX_REQUESTS_PER_FRAME = 50;
@@ -32,6 +34,7 @@ public class VulkanOctreeTraverser {
     private final IntArrayList lastSkirtMasks = new IntArrayList(8192);
     private FrustumIntersection lastFrustum;
     private int lastCulledByVanillaCount = 0;
+    private IntConsumer nodeTouchCallback;
 
     public VulkanOctreeTraverser(
         NodeManager nodeManager,
@@ -39,6 +42,10 @@ public class VulkanOctreeTraverser {
     ) {
         this.nodeManager = nodeManager;
         this.renderGen = renderGen;
+    }
+
+    public void setNodeTouchCallback(IntConsumer callback) {
+        this.nodeTouchCallback = callback;
     }
 
     public FrustumIntersection getLastFrustum() {
@@ -62,7 +69,7 @@ public class VulkanOctreeTraverser {
         float sectionRenderDistance,
         IntArrayList outVisibleSections
     ) {
-        return this.traverse(camera, viewRotation, projMatrix, viewportWidth, viewportHeight, sectionRenderDistance, outVisibleSections, true);
+        return this.traverse(camera, viewRotation, projMatrix, viewportWidth, viewportHeight, sectionRenderDistance, outVisibleSections, 1.0);
     }
 
     public int traverse(
@@ -73,7 +80,7 @@ public class VulkanOctreeTraverser {
         int viewportHeight,
         float sectionRenderDistance,
         IntArrayList outVisibleSections,
-        boolean allowNewRequests
+        double admissionScale
     ) {
         outVisibleSections.clear();
         this.visiblePositions.clear();
@@ -115,8 +122,9 @@ public class VulkanOctreeTraverser {
             0.0,
             (TARGET_QUEUE_SIZE - pendingTasks) / TARGET_QUEUE_SIZE
         );
-        int maxRequests = allowNewRequests
-            ? (int) Math.ceil(fullness * fullness * MAX_REQUESTS_PER_FRAME)
+        double clampedScale = Math.clamp(admissionScale, 0.0, 1.0);
+        int maxRequests = clampedScale > 0.0
+            ? (int) Math.ceil(fullness * fullness * MAX_REQUESTS_PER_FRAME * clampedScale)
             : 0;
 
         // Vanilla Minecraft render distance tracking for LOD boundary culling
@@ -191,6 +199,10 @@ public class VulkanOctreeTraverser {
                 ) {
                     continue;
                 }
+            }
+
+            if (lvl < 2 && this.nodeTouchCallback != null) {
+                this.nodeTouchCallback.accept(nodeId);
             }
 
             // LoD Boundary Culling: if fully inside vanilla loaded range, cull to avoid duplicate rendering!

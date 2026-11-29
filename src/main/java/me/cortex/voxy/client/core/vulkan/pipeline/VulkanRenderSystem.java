@@ -6,7 +6,9 @@ import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.IVoxyRenderSystem;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
@@ -21,12 +23,10 @@ import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
-import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
-import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -57,24 +57,15 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
     private final VulkanSSAO ssao;
     private final SectionUpdateRouter router;
     private final NodeManager nodeManager;
+    private final VulkanLodEvictor lodEvictor;
     private final VulkanOctreeTraverser traverser;
     private final RenderGenerationService renderGen;
     private final RenderDistanceTracker renderDistanceTracker;
 
-    private static final long STALE_PRUNE_WHEN_ZOOMED_FREE_BYTES = 768L * 1024 * 1024;
-    private static final int STALE_PRUNE_WHEN_ZOOMED_FREE_SECTIONS = 131_072;
-    private static final long SOFT_FREE_BYTES = 384L * 1024 * 1024;
-    private static final long TARGET_FREE_BYTES = 512L * 1024 * 1024;
-    private static final long REQUEST_PAUSE_FREE_BYTES = 192L * 1024 * 1024;
-    private static final int SOFT_FREE_SECTIONS = 65_536;
-    private static final int TARGET_FREE_SECTIONS = 81_920;
-    private static final int REQUEST_PAUSE_FREE_SECTIONS = 16_384;
-
     private final ConcurrentLinkedQueue<BuiltSection> completedMeshesQueue = new ConcurrentLinkedQueue<>();
-    private final ArrayDeque<BuiltSection> pendingMeshesQueue = new ArrayDeque<>(512);
+    private final Long2ObjectLinkedOpenHashMap<BuiltSection> pendingMeshes = new Long2ObjectLinkedOpenHashMap<>(256);
     private final ConcurrentLinkedQueue<ChildChange> childChangesQueue = new ConcurrentLinkedQueue<>();
     private final IntArrayList activeSectionIds = new IntArrayList(8192);
-    private int evictionTickCounter = 0;
 
     public VulkanRenderSystem(WorldEngine world, ServiceManager sm) {
         this.worldIn = world;
@@ -107,7 +98,9 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
                 section -> this.childChangesQueue.add(new ChildChange(section.key, section.getNonEmptyChildren()))
         );
 
+        this.lodEvictor = new VulkanLodEvictor(this.nodeManager, this.geometryManager);
         this.traverser = new VulkanOctreeTraverser(this.nodeManager, this.renderGen);
+        this.traverser.setNodeTouchCallback(this.lodEvictor::touchNode);
 
         Arrays.stream(world.getMapper().getBiomeEntries()).forEach(this.modelService::addBiome);
         world.getMapper().setBiomeCallback(this.modelService::addBiome);
@@ -141,6 +134,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
     public void onFrameStart() {
         int frameIdx = this.sectionRenderer.beginFrame();
         this.geometryManager.beginFrame(frameIdx);
+        this.lodEvictor.beginFrame();
 
         // Drain child changes
         ChildChange change;
@@ -148,24 +142,31 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             this.nodeManager.processChildChange(change.key, change.childExistence);
         }
 
-        // Drain completed mesh results (defer non-empty meshes if VRAM/arena is temporarily full
-        // so nodes never get falsely marked as EMPTY_GEOMETRY_ID)
+        // Coalesce completed meshes by section position and upload all meshes that currently fit
+        // (empty updates and smaller meshes are never head-of-line blocked by a deferred large mesh).
         BuiltSection built;
         while ((built = this.completedMeshesQueue.poll()) != null) {
-            this.pendingMeshesQueue.addLast(built);
-        }
-        while (!this.pendingMeshesQueue.isEmpty()) {
-            BuiltSection next = this.pendingMeshesQueue.peekFirst();
-            if (!this.nodeManager.isTrackedPosition(next.position)) {
-                this.pendingMeshesQueue.pollFirst();
-                next.free();
+            if (built.isEmpty() && !this.pendingMeshes.containsKey(built.position)) {
+                this.nodeManager.processGeometryResult(built);
                 continue;
             }
-            if (next.isEmpty() || this.geometryManager.canAllocate(next)) {
-                this.pendingMeshesQueue.pollFirst();
-                this.nodeManager.processGeometryResult(next);
-            } else {
-                break;
+            BuiltSection superseded = this.pendingMeshes.put(built.position, built);
+            if (superseded != null) {
+                superseded.free();
+            }
+        }
+        if (!this.pendingMeshes.isEmpty()) {
+            ObjectIterator<Long2ObjectMap.Entry<BuiltSection>> iter = this.pendingMeshes.long2ObjectEntrySet().fastIterator();
+            while (iter.hasNext()) {
+                Long2ObjectMap.Entry<BuiltSection> entry = iter.next();
+                BuiltSection mesh = entry.getValue();
+                if (!this.nodeManager.isTrackedPosition(mesh.position)) {
+                    iter.remove();
+                    mesh.free();
+                } else if (mesh.isEmpty() || this.geometryManager.canAllocate(mesh)) {
+                    iter.remove();
+                    this.nodeManager.processGeometryResult(mesh);
+                }
             }
         }
 
@@ -243,13 +244,12 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         int width = client.getWindow().getWidth();
         int height = client.getWindow().getHeight();
 
-        // Run hierarchical octree traversal (pause new requests while VRAM pressure or deferred queue clears)
-        boolean allowNewRequests = this.pendingMeshesQueue.isEmpty()
-                && this.geometryManager.getProjectedFreeBytes() >= REQUEST_PAUSE_FREE_BYTES
-                && this.geometryManager.getProjectedFreeSections() >= REQUEST_PAUSE_FREE_SECTIONS;
+        // Run hierarchical octree traversal with smooth VRAM admission scaling
+        boolean hasDeferred = !this.pendingMeshes.isEmpty();
+        double admissionScale = this.lodEvictor.computeAdmissionScale(hasDeferred);
         int visibleCount = this.traverser.traverse(
                 camera, viewMatrix, mcProj, width, height,
-                VoxyConfig.CONFIG.sectionRenderDistance, this.activeSectionIds, allowNewRequests
+                VoxyConfig.CONFIG.sectionRenderDistance, this.activeSectionIds, admissionScale
         );
 
         if (visibleCount > 0) {
@@ -263,195 +263,10 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             this.sectionRenderer.clearDrawCalls();
         }
 
-        // Evict distant node geometry if memory is tight or stale after zoom
+        // O(1) LRU eviction for outside-frustum fine LODs
         float m11 = Math.abs(activeProj.m11());
         float zoomRatio = Math.max(1.0f, m11 / 1.37f);
-        this.tickEviction(camX, camY, camZ, zoomRatio);
-    }
-
-    private void tickEviction(double camX, double camY, double camZ, float zoomRatio) {
-        this.evictionTickCounter++;
-
-        boolean hasDeferred = !this.pendingMeshesQueue.isEmpty();
-        long projectedFree = this.geometryManager.getProjectedFreeBytes();
-        int projectedFreeSections = this.geometryManager.getProjectedFreeSections();
-        boolean needsMoreFreeSpace = projectedFree < SOFT_FREE_BYTES || projectedFreeSections < SOFT_FREE_SECTIONS;
-        boolean needsFragmentationRelief = hasDeferred && this.geometryManager.getPendingRemovalBytes() < 64L * 1024 * 1024;
-        boolean underPressure = needsMoreFreeSpace || needsFragmentationRelief;
-        boolean shouldPruneStaleWhileZoomed = zoomRatio <= 1.25f
-                || projectedFree < STALE_PRUNE_WHEN_ZOOMED_FREE_BYTES
-                || projectedFreeSections < STALE_PRUNE_WHEN_ZOOMED_FREE_SECTIONS;
-        boolean periodicStale = (this.evictionTickCounter % 15 == 0) && shouldPruneStaleWhileZoomed;
-
-        if (!underPressure && !periodicStale) return;
-
-        long[] positions = this.nodeManager.getActiveSectionPositions();
-        if (positions.length == 0) return;
-
-        FrustumIntersection frustum = this.traverser.getLastFrustum();
-
-        // 1. Stale fine-level node pruning (periodic):
-        // Evict Level 0 and Level 1 LEAF nodes whose parent is also strictly outside the frustum,
-        // avoiding collapse/rebuild thrashing on nodes straddling the zoomed frustum boundary.
-        if (periodicStale) {
-            LongArrayList staleList = new LongArrayList();
-            double clampedZoom = Math.min(zoomRatio, 1.5);
-            double maxLvl0Dist = 480.0 * clampedZoom;
-            double maxLvl0DistSq = maxLvl0Dist * maxLvl0Dist;
-            double maxLvl1Dist = 960.0 * clampedZoom;
-            double maxLvl1DistSq = maxLvl1Dist * maxLvl1Dist;
-
-            for (long pos : positions) {
-                int lvl = WorldEngine.getLevel(pos);
-                if (lvl >= 2 || !this.nodeManager.isLeafNode(pos)) continue;
-
-                if (isInsideFrustum(frustum, pos, camX, camY, camZ)) continue;
-                if (isParentInsideFrustum(frustum, pos, camX, camY, camZ)) continue;
-
-                double distSq = getHorizontalDistanceSq(pos, camX, camZ);
-                if ((lvl == 0 && distSq > maxLvl0DistSq) || (lvl == 1 && distSq > maxLvl1DistSq)) {
-                    staleList.add(pos);
-                }
-            }
-
-            if (!staleList.isEmpty()) {
-                sortCandidatesByLevelAndDist(staleList, camX, camZ);
-                int evicted = evictLeafCandidates(staleList, 512, false);
-                if (evicted > 0) {
-                    Logger.info("Vulkan LOD pruning: collapsed " + evicted + " stale fine-level leaf groups (active: " + positions.length + ")");
-                }
-            }
-        }
-
-        // 2. Pressure eviction (runs every frame when projected free memory/slots are below target)
-        projectedFree = this.geometryManager.getProjectedFreeBytes();
-        projectedFreeSections = this.geometryManager.getProjectedFreeSections();
-        needsMoreFreeSpace = projectedFree < SOFT_FREE_BYTES || projectedFreeSections < SOFT_FREE_SECTIONS;
-        needsFragmentationRelief = hasDeferred && this.geometryManager.getPendingRemovalBytes() < 64L * 1024 * 1024;
-        if (!needsMoreFreeSpace && !needsFragmentationRelief) {
-            return;
-        }
-
-        LongArrayList primaryCandidates = new LongArrayList();
-        LongArrayList straddlingCandidates = new LongArrayList();
-        for (long pos : positions) {
-            int lvl = WorldEngine.getLevel(pos);
-            if (lvl >= 2 || !this.nodeManager.isLeafNode(pos)) continue;
-            if (isInsideFrustum(frustum, pos, camX, camY, camZ)) continue;
-
-            if (isParentInsideFrustum(frustum, pos, camX, camY, camZ)) {
-                if (lvl == 0) {
-                    straddlingCandidates.add(pos);
-                }
-            } else {
-                primaryCandidates.add(pos);
-            }
-        }
-
-        int totalEvicted = 0;
-        if (!primaryCandidates.isEmpty()) {
-            sortCandidatesByLevelAndDist(primaryCandidates, camX, camZ);
-            totalEvicted += evictLeafCandidates(primaryCandidates, 2048, true);
-        }
-
-        // Pass B: only in genuine severe shortage (< 192MB free or blocked deferred uploads), allow collapsing
-        // outside-frustum Level 0 leaves whose Level 1 parent straddles the frustum boundary.
-        if (!straddlingCandidates.isEmpty()
-                && (this.geometryManager.getProjectedFreeBytes() < REQUEST_PAUSE_FREE_BYTES
-                    || this.geometryManager.getProjectedFreeSections() < REQUEST_PAUSE_FREE_SECTIONS
-                    || (hasDeferred && this.geometryManager.getPendingRemovalBytes() < 64L * 1024 * 1024))) {
-            sortCandidatesByLevelAndDist(straddlingCandidates, camX, camZ);
-            totalEvicted += evictLeafCandidates(straddlingCandidates, 512, true);
-        }
-
-        if (totalEvicted > 0) {
-            Logger.info("Vulkan geometry eviction triggered: collapsed " + totalEvicted +
-                    " outside-frustum leaf groups. Free: " + (this.geometryManager.getFreeBytes() / (1024 * 1024)) +
-                    "MB (projected " + (this.geometryManager.getProjectedFreeBytes() / (1024 * 1024)) + "MB) / " +
-                    (this.geometryManager.getCapacityBytes() / (1024 * 1024)) + "MB");
-        }
-    }
-
-    private int evictLeafCandidates(LongArrayList candidates, int maxCollapses, boolean stopAtTargetHeadroom) {
-        int collapsed = 0;
-        for (int i = 0; i < candidates.size() && collapsed < maxCollapses; i++) {
-            if (stopAtTargetHeadroom
-                    && this.geometryManager.getProjectedFreeBytes() >= TARGET_FREE_BYTES
-                    && this.geometryManager.getProjectedFreeSections() >= TARGET_FREE_SECTIONS
-                    && (this.pendingMeshesQueue.isEmpty() || this.geometryManager.getPendingRemovalBytes() >= 64L * 1024 * 1024)) {
-                break;
-            }
-            long pos = candidates.getLong(i);
-            // Only evict if still an active leaf; collapsing one Level 0 sibling removes all siblings at once
-            if (!this.nodeManager.isLeafNode(pos)) {
-                continue;
-            }
-            this.nodeManager.removeNodeGeometry(pos);
-            collapsed++;
-        }
-        return collapsed;
-    }
-
-    private static void sortCandidatesByLevelAndDist(LongArrayList list, double camX, double camZ) {
-        list.sort((a, b) -> {
-            int lvlA = WorldEngine.getLevel(a);
-            int lvlB = WorldEngine.getLevel(b);
-            if (lvlA != lvlB) {
-                return Integer.compare(lvlA, lvlB);
-            }
-            return Double.compare(getHorizontalDistanceSq(b, camX, camZ), getHorizontalDistanceSq(a, camX, camZ));
-        });
-    }
-
-    private static boolean isParentInsideFrustum(FrustumIntersection frustum, long pos, double camX, double camY, double camZ) {
-        int lvl = WorldEngine.getLevel(pos);
-        if (lvl >= WorldEngine.MAX_LOD_LAYER) return true;
-        long parentPos = WorldEngine.getWorldSectionId(
-                lvl + 1,
-                WorldEngine.getX(pos) >> 1,
-                WorldEngine.getY(pos) >> 1,
-                WorldEngine.getZ(pos) >> 1
-        );
-        return isInsideFrustum(frustum, parentPos, camX, camY, camZ);
-    }
-
-    private static boolean isInsideFrustum(FrustumIntersection frustum, long pos, double camX, double camY, double camZ) {
-        int lvl = WorldEngine.getLevel(pos);
-        double minX = (double) (WorldEngine.getX(pos) << lvl) * 32.0;
-        double minY = (double) (WorldEngine.getY(pos) << lvl) * 32.0;
-        double minZ = (double) (WorldEngine.getZ(pos) << lvl) * 32.0;
-        double size = (double) (32 << lvl);
-        double maxX = minX + size;
-        double maxY = minY + size;
-        double maxZ = minZ + size;
-
-        // If camera is near or inside the node bounding box, protect it
-        double dx = Math.max(0.0, Math.max(minX - camX, camX - maxX));
-        double dy = Math.max(0.0, Math.max(minY - camY, camY - maxY));
-        double dz = Math.max(0.0, Math.max(minZ - camZ, camZ - maxZ));
-        if (dx * dx + dy * dy + dz * dz < size * size * 2.0) {
-            return true;
-        }
-
-        if (frustum == null) return true;
-
-        float relMinX = (float) (minX - camX);
-        float relMaxX = (float) (maxX - camX);
-        float relMinY = (float) (minY - camY);
-        float relMaxY = (float) (maxY - camY);
-        float relMinZ = (float) (minZ - camZ);
-        float relMaxZ = (float) (maxZ - camZ);
-
-        return frustum.testAab(relMinX, relMinY, relMinZ, relMaxX, relMaxY, relMaxZ);
-    }
-
-    private static double getHorizontalDistanceSq(long pos, double camX, double camZ) {
-        int lvl = WorldEngine.getLevel(pos);
-        double x = (double) ((WorldEngine.getX(pos) << lvl) * 32 + (16 << lvl));
-        double z = (double) ((WorldEngine.getZ(pos) << lvl) * 32 + (16 << lvl));
-        double dx = x - camX;
-        double dz = z - camZ;
-        return dx * dx + dz * dz;
+        this.lodEvictor.evict(camX, camY, camZ, zoomRatio, this.traverser.getLastFrustum(), hasDeferred);
     }
 
     @Override
@@ -615,9 +430,10 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
         while ((built = this.completedMeshesQueue.poll()) != null) {
             built.free();
         }
-        while ((built = this.pendingMeshesQueue.pollFirst()) != null) {
-            built.free();
+        for (BuiltSection pending : this.pendingMeshes.values()) {
+            pending.free();
         }
+        this.pendingMeshes.clear();
         this.childChangesQueue.clear();
 
         this.worldIn.releaseRef();
