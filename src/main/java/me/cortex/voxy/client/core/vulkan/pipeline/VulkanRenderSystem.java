@@ -441,7 +441,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
             long vkDepthSampler = this.bridge.getVkSampler(sampler);
 
             float vanillaRd = mc.options != null ? mc.options.getEffectiveRenderDistance() * 16.0f : 192.0f;
-            this.ssao.render(cb, vkDepthView, vkDepthSampler, rawMCProj, width, height, vanillaRd);
+            this.ssao.render(cb, vkDepthView, vkDepthSampler, this.sectionRenderer.getViewport().projection, width, height, vanillaRd);
         }
     }
 

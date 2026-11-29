@@ -409,34 +409,42 @@ public class VulkanOctreeTraverser {
     ) {
         if (chunkCache == null || vanillaRenderDistance <= 0) return false;
 
-        // In Minecraft, chunk sections are culled in 3D (both horizontally and vertically).
-        // A node can ONLY be fully inside vanilla's rendered region if its furthest point
-        // is within vanilla's render envelope in 3D.
-        // We use a conservative inner safety margin (vanillaRenderDistance - 5.0 section)
-        // so Voxy slightly underlaps vanilla chunks rather than leaving holes at unmeshed edge boundaries.
-        double safeRdBlocks = Math.max(
+        // Vanilla Minecraft 26.3 culls chunk sections as a vertical cylinder:
+        // horizontally within ChunkTrackingView (~renderDistance chunks) and vertically
+        // within |sectionY - camSectionY| <= renderDistance (SectionOcclusionGraph.getRelativeFrom).
+        // Use a conservative 5-chunk horizontal safety margin and 2-section vertical safety margin
+        // so Voxy keeps a safe overlap ring without culling sections vanilla still renders.
+        double safeHorizBlocks = Math.max(
             16.0,
             (vanillaRenderDistance - 5.0) * 16.0
         );
-        double safeRdSq = safeRdBlocks * safeRdBlocks;
+        double safeHorizSq = safeHorizBlocks * safeHorizBlocks;
 
         double dxFar = Math.max(Math.abs(minX - camX), Math.abs(maxX - camX));
-        double dyFar = Math.max(Math.abs(minY - camY), Math.abs(maxY - camY));
         double dzFar = Math.max(Math.abs(minZ - camZ), Math.abs(maxZ - camZ));
-        double distFar3DSq = dxFar * dxFar + dyFar * dyFar + dzFar * dzFar;
-
-        // If furthest 3D point is outside vanilla render sphere, it cannot be fully inside!
-        // This is crucial at high altitude: when player is at high Y, the ground directly beneath
-        // has large dy and is beyond vanilla's vertical render distance, so Voxy MUST NOT cull it!
-        if (distFar3DSq > safeRdSq) {
+        if (dxFar * dxFar + dzFar * dzFar > safeHorizSq) {
             return false;
         }
 
-        if (lvl == 0) {
-            int startChunkX = x << 1;
-            int startChunkZ = z << 1;
-            for (int cx = startChunkX; cx <= startChunkX + 1; cx++) {
-                for (int cz = startChunkZ; cz <= startChunkZ + 1; cz++) {
+        int camSecY = (int) Math.floor(camY) >> 4;
+        int minSecY = (y << lvl) << 1;
+        int maxSecY = minSecY + (2 << lvl) - 1;
+        int safeVertSections = Math.max(1, vanillaRenderDistance - 2);
+        if (
+            Math.abs(minSecY - camSecY) > safeVertSections ||
+            Math.abs(maxSecY - camSecY) > safeVertSections
+        ) {
+            return false;
+        }
+
+        int minCX = (x << lvl) * 2;
+        int maxCX = minCX + (2 << lvl) - 1;
+        int minCZ = (z << lvl) * 2;
+        int maxCZ = minCZ + (2 << lvl) - 1;
+
+        if (lvl <= 1) {
+            for (int cx = minCX; cx <= maxCX; cx++) {
+                for (int cz = minCZ; cz <= maxCZ; cz++) {
                     if (
                         !isChunkLoaded(
                             chunkCache,
@@ -453,12 +461,6 @@ public class VulkanOctreeTraverser {
             }
             return true;
         } else {
-            // For lvl > 0: check the 4 corner chunks of this node
-            int minCX = (x << lvl) * 2;
-            int maxCX = minCX + (2 << lvl) - 1;
-            int minCZ = (z << lvl) * 2;
-            int maxCZ = minCZ + (2 << lvl) - 1;
-
             return (
                 isChunkLoaded(
                     chunkCache,

@@ -196,6 +196,10 @@ public class VulkanTerrainPipeline {
                 .polygonMode(VK12.VK_POLYGON_MODE_FILL)
                 .cullMode(VK12.VK_CULL_MODE_NONE)
                 .frontFace(VK12.VK_FRONT_FACE_COUNTER_CLOCKWISE)
+                .depthBiasEnable(true)
+                .depthBiasConstantFactor(-2.0f)
+                .depthBiasClamp(0.0f)
+                .depthBiasSlopeFactor(-1.0f)
                 .lineWidth(1.0f);
 
         VkPipelineMultisampleStateCreateInfo multisample = VkPipelineMultisampleStateCreateInfo.calloc(stack)
@@ -206,7 +210,7 @@ public class VulkanTerrainPipeline {
                 .sType(VK12.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
                 .depthTestEnable(true)
                 .depthWriteEnable(!translucent)
-                .depthCompareOp(VK12.VK_COMPARE_OP_GREATER_OR_EQUAL); // Minecraft 26.3 Reverse-Z
+                .depthCompareOp(VK12.VK_COMPARE_OP_GREATER); // Minecraft 26.3 Reverse-Z; biased behind vanilla on ties
 
         VkPipelineColorBlendAttachmentState.Buffer blendAttachments = VkPipelineColorBlendAttachmentState.calloc(1, stack);
         if (translucent) {
