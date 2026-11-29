@@ -50,6 +50,7 @@ public final class VulkanBridge {
     public static final int FRAMES_IN_FLIGHT = 2;
     private final VulkanDevice vulkanDevice;
     private final long[] transientCommandPools = new long[FRAMES_IN_FLIGHT];
+    private final VkCommandBuffer[] transientCommandBuffers = new VkCommandBuffer[FRAMES_IN_FLIGHT];
     private final long[] transientFences = new long[FRAMES_IN_FLIGHT];
 
     private void ensureTransientCommandPool() {
@@ -66,12 +67,25 @@ public final class VulkanBridge {
                         .flags(VK12.VK_FENCE_CREATE_SIGNALED_BIT);
                 LongBuffer pFence = stack.callocLong(1);
 
+                PointerBuffer pCb = stack.callocPointer(1);
+
                 for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
                     int res = VK12.vkCreateCommandPool(this.vulkanDevice.vkDevice(), poolInfo, null, pPool);
                     if (res != VK12.VK_SUCCESS) {
                         throw new RuntimeException("Failed to create transient VkCommandPool: " + res);
                     }
                     this.transientCommandPools[i] = pPool.get(0);
+
+                    VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.calloc(stack)
+                            .sType(VK12.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+                            .commandPool(this.transientCommandPools[i])
+                            .level(VK12.VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+                            .commandBufferCount(1);
+                    res = VK12.vkAllocateCommandBuffers(this.vulkanDevice.vkDevice(), allocInfo, pCb);
+                    if (res != VK12.VK_SUCCESS) {
+                        throw new RuntimeException("Failed to allocate transient VkCommandBuffer: " + res);
+                    }
+                    this.transientCommandBuffers[i] = new VkCommandBuffer(pCb.get(0), this.vulkanDevice.vkDevice());
 
                     res = VK12.vkCreateFence(this.vulkanDevice.vkDevice(), fenceInfo, null, pFence);
                     if (res != VK12.VK_SUCCESS) {
@@ -213,23 +227,12 @@ public final class VulkanBridge {
         VK12.vkResetFences(this.vulkanDevice.vkDevice(), fence);
         VK12.vkResetCommandPool(this.vulkanDevice.vkDevice(), this.transientCommandPools[idx], 0);
 
+        VkCommandBuffer cb = this.transientCommandBuffers[idx];
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.calloc(stack)
-                    .sType(VK12.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
-                    .commandPool(this.transientCommandPools[idx])
-                    .level(VK12.VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-                    .commandBufferCount(1);
-            PointerBuffer pCb = stack.callocPointer(1);
-            int res = VK12.vkAllocateCommandBuffers(this.vulkanDevice.vkDevice(), allocInfo, pCb);
-            if (res != VK12.VK_SUCCESS) {
-                throw new RuntimeException("Failed to allocate transient VkCommandBuffer: " + res);
-            }
-            VkCommandBuffer cb = new VkCommandBuffer(pCb.get(0), this.vulkanDevice.vkDevice());
-
             VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
                     .sType(VK12.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                     .flags(VK12.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-            res = VK12.vkBeginCommandBuffer(cb, beginInfo);
+            int res = VK12.vkBeginCommandBuffer(cb, beginInfo);
             if (res != VK12.VK_SUCCESS) {
                 throw new RuntimeException("Failed to begin transient VkCommandBuffer: " + res);
             }
@@ -368,6 +371,7 @@ public final class VulkanBridge {
                 VK12.vkDestroyCommandPool(this.vulkanDevice.vkDevice(), this.transientCommandPools[i], null);
                 this.transientCommandPools[i] = 0;
             }
+            this.transientCommandBuffers[i] = null;
         }
     }
 }
