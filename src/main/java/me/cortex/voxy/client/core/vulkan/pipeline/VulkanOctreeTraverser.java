@@ -63,7 +63,7 @@ public class VulkanOctreeTraverser {
         double maxDistSq = (double) maxDistBlocks * (double) maxDistBlocks;
 
         float nearFrustum = 0.05f;
-        float farFrustum = maxDistBlocks;
+        float farFrustum = VulkanViewport.computeFarPlane(maxDistBlocks, camY);
         Matrix4f frustumProj = new Matrix4f(projMatrix)
             .m22((farFrustum + nearFrustum) / (nearFrustum - farFrustum))
             .m32(

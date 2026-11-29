@@ -75,3 +75,14 @@ Voxy 的 compute 和 GPU-driven culling增加自己的后端接口。Vulkan 实�
 - **视觉/感知**：`vision.screenshot`、`vision.describeScene`、`perception.blocks`、`perception.entities`、`perception.scan`
 - **服务端/世界**（进单人世界集成服可用；若在主菜单则 `serverPresent: false`）：`world.getBlock`、`world.setBlock`、`world.raycast`、`command.run`、`players.teleport`
 - **默认关闭的开关**（见 `run/config/mcpfabric.config.json`）：`enableUiControl`、`enableMenuUiControl`、`enableSupervisedControl`、`enableDevTools` 默认均为 `false`。
+
+### 4. 实战经验与常见陷阱
+- **启动前先查端口与存档锁**：在启动 `./gradlew runClient` 或 `./gradlew runTestWorld` 之前，先用 `lsof -i :25599` 和 `lsof run/saves/voxy_test/session.lock` 检查是否已有残留/运行中的客户端实例。如果已有实例占用 `voxy_test`，切勿直接再起第二个 `runClient`——新实例会顺延端口（如 `25600`）并覆盖 `~/.mcpfabric/bridge.json`（导致丢失旧实例的 `token`），同时新实例也无法进入被锁住的 `sp:voxy_test`（`joinable: false` / `not_joinable`）。应先确认是否清理旧实例后再启动。
+- **确认进图与就绪状态**：启动后等待 `bridge.json` 更新并轮询 `screen.get`，直到 `canJoin == true` 或 `inWorld == true` 再执行 `session.join` 或世界操作。
+- **传参与实体选择器注意事项**：
+  - `command.run` 在集成服务端执行，`@s` 会报 `未找到实体`，应使用 `@p` 或具体玩家名（可通过 `players.list` 获取）。
+  - `players.teleport` 必须传 `player` 参数，例如 `{"player": "<name>", "x": 112.4, "y": 151.0, "z": 246.25}`。
+  - `world.getBlocks` 的范围参数为对象 `{"from": {"x":..,"y":..,"z":..}, "to": {"x":..,"y":..,"z":..}}`。
+  - `world.setBlock` 的方块参数名是 `blockId`（如 `{"x": 112, "y": 149, "z": 246, "blockId": "minecraft:barrier"}`）。
+- **高空悬停防坠落**：在创造模式下 `tp` 到高空后，如果玩家此前未处于飞行状态，等待渲染的几秒内会直接自由落体掉回地面。定点高空截图前应在脚下（如 `y - 2`）临时放置隐形方块 `minecraft:barrier`（通过 `command.run` 执行 `setblock` 或 `world.setBlock`），截图后再用 `player.getState` 复核 `y` 坐标并将屏障方块恢复为 `minecraft:air`。
+- **渲染问题快速二分定位**：遇到画面破洞、黑块或 Z-fighting 时，先临时关闭 Voxy 渲染（`run/config/voxy-config.json` 中 `"enable_rendering": false`）用 `mcpfabric` 截一张纯原版对照图区分原版 vs Voxy，必要时在着色器中按 pass 染色，一帧即可定位归属，避免盲猜。

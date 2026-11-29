@@ -476,7 +476,7 @@ public class VulkanRenderSystem implements IVoxyRenderSystem {
 
     @Override
     public void setRenderDistance(float renderDistance) {
-        this.renderDistanceTracker.setRenderDistance((int) Math.ceil(renderDistance + 1));
+        this.renderDistanceTracker.setRenderDistance((int) Math.ceil(renderDistance + 2));
     }
 
     @Override

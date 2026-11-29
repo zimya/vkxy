@@ -214,6 +214,18 @@ void main() {
             return;
         }
         #else
+        if (fadeLerp > 0.0) {
+            if (fadeLerp >= 1.0) {
+                discard;
+                return;
+            }
+            // Interleaved gradient noise dithering for smooth opaque LoD edge fade into the sky
+            float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            if (fadeLerp >= noise) {
+                discard;
+                return;
+            }
+        }
         colour.rgb = mix(colour.rgb, fogColor.rgb, totalFog * fogColor.a);
         #endif
     }

@@ -183,13 +183,24 @@ public class VulkanViewport {
         this.prevValid = true;
     }
 
+    public static float computeFarPlane(float renderDistBlocks, double camY) {
+        float maxVertDist = (float) Math.abs(camY) + 2048.0f;
+        float requiredFar = (float) Math.hypot(renderDistBlocks + 512.0f, maxVertDist) + 1024.0f;
+        return Math.max(16f * 3000f, Math.max(renderDistBlocks * 2.0f, requiredFar));
+    }
+
     public static Matrix4f computeVulkanProjection(Matrix4fc baseProjection) {
         var rawMCProj = Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState.cameraRenderState.projectionMatrix;
         var extraProjection = rawMCProj.invert(new Matrix4f()).mul(baseProjection);
         var properties = me.cortex.voxy.client.core.RenderProperties.getRenderProperties();
 
+        var camera = Minecraft.getInstance().gameRenderer.mainCamera();
+        double camY = camera != null ? camera.position().y() : 0.0;
         float near = 0.05f;
-        float far = 16f * 3000f; // 48000 blocks
+        float renderDistBlocks = me.cortex.voxy.client.config.VoxyConfig.CONFIG != null
+                ? me.cortex.voxy.client.config.VoxyConfig.CONFIG.sectionRenderDistance * 512.0f
+                : 8192.0f;
+        float far = computeFarPlane(renderDistBlocks, camY);
 
         // Flip near and far on reverse depth
         if (properties.isReverseZ()) {
